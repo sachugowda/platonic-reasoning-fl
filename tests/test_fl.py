@@ -12,6 +12,12 @@ def test_retrieval_is_perfect_for_identical_spaces():
     assert r["i2t_R@1"] == 1.0 and r["t2i_R@1"] == 1.0
 
 
+def test_degenerate_map_scores_zero_not_one():
+    Z = np.zeros((20, 4))
+    T = np.random.default_rng(0).normal(size=(20, 4))
+    assert align.retrieval(Z, T, np.arange(20))["i2t_R@1"] == 0.0
+
+
 def test_whitener_whitens_and_moments_merge_exactly():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(4000, 6)) @ rng.normal(size=(6, 6)) + 3

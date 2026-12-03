@@ -114,7 +114,13 @@ def cross(A: np.ndarray, T: np.ndarray, normalize: bool = True) -> np.ndarray:
 
 def polar(M: np.ndarray) -> np.ndarray:
     """Orthogonal polar factor of ``M`` (the Procrustes rotation maximising tr(Q^T M))."""
-    U, _, Vt = np.linalg.svd(M, full_matrices=False)
+    if not np.all(np.isfinite(M)):
+        raise FloatingPointError("cross-moment has non-finite entries")
+    try:
+        U, _, Vt = np.linalg.svd(M, full_matrices=False)
+    except np.linalg.LinAlgError:  # LAPACK's gesdd occasionally fails to converge; gesvd is slower but robust
+        import scipy.linalg
+        U, _, Vt = scipy.linalg.svd(M, full_matrices=False, lapack_driver="gesvd")
     return U @ Vt
 
 
@@ -168,7 +174,8 @@ def retrieval(Z: np.ndarray, Tc: np.ndarray, gt: np.ndarray, ks=(1, 5, 10)) -> d
     """Recall@k of the correct text ``gt[i]`` among candidates ``Tc`` for query ``Z[i]`` (cosine),
     in both directions (texts that are the gt of several queries count once, as in the paper)."""
     S = unit(Z) @ unit(Tc).T
-    rank_i2t = (S > S[np.arange(len(Z)), gt][:, None]).sum(1)
+    # ties count against the query (pessimistic rank), so a degenerate map (e.g. all zeros) scores 0
+    rank_i2t = (S >= S[np.arange(len(Z)), gt][:, None]).sum(1) - 1
     out = {f"i2t_R@{k}": float((rank_i2t < k).mean()) for k in ks}
     # text -> input: for each candidate text that is someone's gt, rank its (first) input
     first = {}
@@ -177,7 +184,7 @@ def retrieval(Z: np.ndarray, Tc: np.ndarray, gt: np.ndarray, ks=(1, 5, 10)) -> d
     cols = np.array(list(first))
     rows = np.array([first[c] for c in cols])
     St = S[:, cols].T
-    rank_t2i = (St > St[np.arange(len(cols)), rows][:, None]).sum(1)
+    rank_t2i = (St >= St[np.arange(len(cols)), rows][:, None]).sum(1) - 1
     out |= {f"t2i_R@{k}": float((rank_t2i < k).mean()) for k in ks}
     return out
 
