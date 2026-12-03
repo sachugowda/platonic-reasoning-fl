@@ -59,11 +59,11 @@ def read_karpathy(path: str, images_dir: str, limit: int | None):
             continue
         split = {"restval": "train"}.get(m["split"], m["split"])
         rows.append((fp, split, [s["raw"].strip() for s in m["sentences"]]))
+    print(f"{len(rows)} images found ({len(meta) - len(rows)} listed in the JSON but missing)", flush=True)
     if limit:
-        rng = np.random.default_rng(0)
-        keep = rng.permutation(len(rows))
+        keep = np.random.default_rng(0).permutation(len(rows))
         rows = [rows[i] for i in sorted(keep[:limit])]
-    print(f"{len(rows)} images found ({len(meta) - len(rows)} listed but missing)", flush=True)
+        print(f"using a random subset of {len(rows)}", flush=True)
     return rows
 
 
@@ -106,7 +106,7 @@ def anchor_features(paths, variant, model_id, bs, workers, device):
     from transformers import AutoImageProcessor, AutoModel
 
     proc = AutoImageProcessor.from_pretrained(model_id)
-    model = AutoModel.from_pretrained(model_id, torch_dtype=torch.float16 if device == "cuda" else torch.float32)
+    model = AutoModel.from_pretrained(model_id, dtype=torch.float16 if device == "cuda" else torch.float32)
     model = model.to(device).eval()
 
     class DS(Dataset):
