@@ -1,0 +1,171 @@
+"""Federated alignment of a frozen anchor into a text space: FedPlato and its baselines.
+
+A *site* holds, for its items: anchor features (unlabeled pool) and a few (anchor, text) pairs. The
+server holds the public text corpus. Every method returns a ``Fitted``: how each site transforms its
+anchor features, the map ``B`` (or one per site), and how texts are transformed, so that a site's
+input is read as ``site_tf[k](a) @ B`` and compared by cosine with ``text_tf(t)``.
+
+What crosses the network, per method (all sums go through secure aggregation):
+- ``paper-rot`` / ``ridge``: pair statistics only (``ridge`` = one-shot sufficient-statistic ridge).
+- ``rotavg``: one rotation per site, averaged by the server (FedAvg of rotations).
+- ``fedplato-*``: anchor moments of the unlabeled pool (round 1), and one d x k pair cross-moment per
+  site (round 2), with Gaussian DP noise on the pair statistics.
+- ``local``: nothing.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from fl import align
+from fl.align import Affine
+from fl.sites import kmeans
+
+
+@dataclass
+class Site:
+    A_pool: np.ndarray  # unlabeled anchor features of the site (as acquired, i.e. shifted)
+    A_pairs: np.ndarray  # anchor features of the site's labeled pairs
+    T_pairs: np.ndarray  # text embeddings of their reports/captions
+
+
+@dataclass
+class Fitted:
+    site_tf: list  # one Affine per site
+    B: np.ndarray | list  # one map, or one per site
+    text_tf: Affine
+
+    def read(self, k: int, A: np.ndarray) -> np.ndarray:
+        B = self.B[k] if isinstance(self.B, list) else self.B
+        return self.site_tf[k](A) @ B
+
+
+def _dp(eps, delta):
+    return align.gaussian_sigma(eps, delta, 1.0)
+
+
+def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, rng=None,
+        shrink=1.0, ridge_lam=1.0, kind="rot") -> Fitted:
+    rng = rng or np.random.default_rng(0)
+    K = len(sites)
+    sigma = _dp(eps, delta)
+    m_sites = [align.moments(s.A_pool) for s in sites]
+    m_all = align.merge(m_sites)
+
+    if method == "paper-rot":
+        # the paper's map: centre both sides, one rotation on the pooled pairs (no whitening)
+        a_tf, t_tf = align.centerer(m_all), align.centerer(m_corpus)
+        M = sum(align.privatize(align.cross(a_tf(s.A_pairs), t_tf(s.T_pairs)), sigma, rng) for s in sites)
+        return Fitted([a_tf] * K, align.polar(M), t_tf)
+
+    if method == "ridge":
+        # one-shot ridge from pair sufficient statistics (X^T X and X^T Y over pairs only)
+        a_tf, t_tf = align.standardizer(m_all), align.centerer(m_corpus)
+        XtX = XtY = 0
+        for s in sites:
+            X, Y = align.unit(a_tf(s.A_pairs)), align.unit(t_tf(s.T_pairs))
+            XtX = XtX + align.privatize(X.T @ X, sigma, rng, symmetric=True)
+            XtY = XtY + align.privatize(X.T @ Y, sigma, rng)
+        return Fitted([a_tf] * K, align.ridge(XtX, XtY, ridge_lam), t_tf)
+
+    t_tf = align.whitener(m_corpus, shrink)
+
+    if method in ("fedplato-global", "rotavg"):
+        a_tfs = [align.whitener(m_all, shrink)] * K
+    elif method in ("fedplato-zca", "local"):
+        a_tfs = [align.whitener(m, shrink) for m in m_sites]
+    elif method == "fedplato-std":
+        stds = [align.standardizer(m) for m in m_sites]
+        m2 = align.merge([align.moments(f(s.A_pool)) for f, s in zip(stds, sites)])  # round 2
+        g = align.whitener(m2, shrink)
+        a_tfs = [f.then(g) for f in stds]
+    elif method == "fedplato-ot":
+        g = align.whitener(m_all, shrink)
+        a_tfs = [align.gaussian_ot(m, m_all, shrink).then(g) for m in m_sites]
+    else:
+        raise ValueError(method)
+
+    Ms = [align.privatize(align.cross(f(s.A_pairs), t_tf(s.T_pairs)), sigma, rng) for f, s in zip(a_tfs, sites)]
+    if method == "local":
+        return Fitted(a_tfs, [align.map_from_cross(M, kind) for M in Ms], t_tf)
+    if method == "rotavg":
+        return Fitted(a_tfs, align.polar(sum(align.polar(M) for M in Ms) / K), t_tf)
+    return Fitted(a_tfs, align.map_from_cross(sum(Ms), kind), t_tf)
+
+
+METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedplato-global", "fedplato-zca", "fedplato-std", "fedplato-ot"]
+
+
+# ----------------------------------------------------------------------------------------------
+# Which items to label: random, local TypiClust, or coordinated (federated) TypiClust.
+# ----------------------------------------------------------------------------------------------
+
+
+def typicality(X: np.ndarray, nn: int = 20) -> np.ndarray:
+    """Inverse mean distance to the ``nn`` nearest neighbours (TypiClust, Hacohen et al. 2022)."""
+    if len(X) <= 1:
+        return np.ones(len(X))
+    m = min(nn, len(X) - 1)
+    D = np.sqrt(np.clip((X**2).sum(1)[:, None] - 2 * X @ X.T + (X**2).sum(1)[None], 0, None))
+    np.fill_diagonal(D, np.inf)
+    return 1 / (np.sort(D, 1)[:, :m].mean(1) + 1e-8)
+
+
+def _prep(X):
+    return align.unit(X - X.mean(0))
+
+
+def select_local(feats: list[np.ndarray], budget: list[int], rng, how="typiclust") -> list[np.ndarray]:
+    """Each site picks its own ``budget[k]`` items: at random, or by TypiClust on its own features."""
+    out = []
+    for X, b in zip(feats, budget):
+        b = min(b, len(X))
+        if how == "random" or b == 0:
+            out.append(rng.choice(len(X), size=b, replace=False))
+            continue
+        Z = _prep(X)
+        _, lab = kmeans(Z, b, rng)
+        picks = []
+        for c in range(b):
+            idx = np.flatnonzero(lab == c)
+            if len(idx):
+                picks.append(idx[typicality(Z[idx]).argmax()])
+        out.append(np.array(picks, dtype=int))
+    return out
+
+
+def select_federated(feats: list[np.ndarray], total: int, rng, refine: int = 5) -> list[np.ndarray]:
+    """Coordinated TypiClust across sites for a total budget.
+
+    1. k-FED clustering: each site runs k-means locally and sends centroids with counts; the server
+       clusters these into ``total`` global clusters (no item leaves a site), then a few Lloyd rounds
+       on per-site cluster sums refine them.
+    2. Each global cluster is labelled by the site holding most of its mass, at that site's most
+       typical member of the cluster (typicality is computed locally).
+    """
+    Zs = [_prep(X) for X in feats]  # features are already in a shared frame (site transforms applied)
+    cents, counts = [], []
+    for Z in Zs:
+        C, lab = kmeans(Z, min(total, len(Z)), rng)
+        cents.append(C)
+        counts.append(np.bincount(lab, minlength=len(C)))
+    G, _ = kmeans(np.concatenate(cents), total, rng, w=np.concatenate(counts).astype(float))
+    for _ in range(refine):  # federated Lloyd: sites send per-cluster sums and counts
+        S, N = np.zeros_like(G), np.zeros(len(G))
+        for Z in Zs:
+            lab = (-2 * Z @ G.T + (G**2).sum(1)).argmin(1)
+            np.add.at(S, lab, Z)
+            N += np.bincount(lab, minlength=len(G))
+        G = np.where(N[:, None] > 0, S / np.maximum(N, 1)[:, None], G)
+    labs = [(-2 * Z @ G.T + (G**2).sum(1)).argmin(1) for Z in Zs]
+    mass = np.stack([np.bincount(lab, minlength=len(G)) for lab in labs])  # sites x clusters
+    picks = [[] for _ in Zs]
+    for c in range(len(G)):
+        if mass[:, c].sum() == 0:
+            continue
+        k = int(mass[:, c].argmax())
+        idx = np.flatnonzero(labs[k] == c)
+        picks[k].append(idx[typicality(Zs[k][idx]).argmax()])
+    return [np.array(p, dtype=int) for p in picks]

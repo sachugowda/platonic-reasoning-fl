@@ -1,0 +1,165 @@
+"""Run the federated alignment experiments on extracted features (CPU only).
+
+    python -m fl.run --features features_flickr30k.npz --out results.csv \\
+        --K 10 --alpha 0.5 --pairs 10 --site-variants clean,blur,jpeg,lowres,noise \\
+        --eps inf,8,4,2,1 --selection random,typiclust,fed-typiclust --seeds 0,1,2
+
+Features file (written by ``fl.extract``): ``anchor__<variant>`` [N, d] for each acquisition variant,
+``text`` [N, k] (first caption of each item), ``split`` [N] in {train, val, test}, and optionally
+``corpus`` [M, k], the public text corpus (all training captions). Every item of a site, its test
+items included, is read in that site's variant, as if acquired on that site's scanner.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import itertools
+import json
+import sys
+import time
+
+import numpy as np
+
+from fl import align, federated, sites as S
+
+
+def load(path: str) -> dict:
+    z = np.load(path, allow_pickle=False)
+    out = {"anchors": {k.split("__", 1)[1]: z[k] for k in z.files if k.startswith("anchor__")},
+           "text": z["text"], "split": z["split"].astype(str)}
+    out["corpus"] = z["corpus"] if "corpus" in z.files else out["text"][out["split"] == "train"]
+    return out
+
+
+def pca_basis(m: dict, r: int) -> tuple[np.ndarray, np.ndarray]:
+    """Top-r principal directions from (aggregated) moments: what a server can compute federatedly."""
+    mu, C = align.mean_cov(m)
+    lam, V = np.linalg.eigh(C)
+    return mu, V[:, ::-1][:, :r]
+
+
+def build(data: dict, K: int, alpha: float, variants: list[str], shift: float, seed: int, n_topics: int,
+          adim: int | None, tdim: int | None):
+    """Sites' anchor features (as acquired) for train and test items, and the transformed texts."""
+    split, T = data["split"], data["text"].astype(np.float64)
+    topic = S.topics(T, n_topics, seed=0)
+    site = S.assign_sites(topic, split, K, alpha, seed)
+    A_site = {}  # item -> features as acquired by its site
+    d = next(iter(data["anchors"].values())).shape[1]
+    shifts = S.affine_shifts(d, K, shift, seed) if shift > 0 else None
+    sd = float(np.sqrt(data["anchors"][variants[0]][split == "train"].astype(np.float64).var(0).mean()))
+    for k in range(K):
+        idx = np.flatnonzero(site == k)
+        A = data["anchors"][variants[k % len(variants)]][idx].astype(np.float64)
+        if shifts:
+            Ak, bk = shifts[k]
+            A = A @ Ak + bk * sd
+        for i, a in zip(idx, A):
+            A_site[i] = a
+    idx_all = np.array(sorted(A_site))
+    A_all = np.stack([A_site[i] for i in idx_all])
+    # federated PCA of the anchor (moments of every site's train pool), PCA of the public text corpus
+    if adim:
+        tr = split[idx_all] == "train"
+        mu, V = pca_basis(align.merge([align.moments(A_all[tr & (site[idx_all] == k)]) for k in range(K)]), adim)
+        A_all = (A_all - mu) @ V
+    corpus = data["corpus"].astype(np.float64)
+    if tdim:
+        mu_t, Vt = pca_basis(align.moments(corpus), tdim)
+        T, corpus = (T - mu_t) @ Vt, (corpus - mu_t) @ Vt
+    A = np.zeros((len(split), A_all.shape[1]))
+    A[idx_all] = A_all
+    return site, A, T, corpus
+
+
+def evaluate(fitted, site, A, T, split, K, part="test") -> dict:
+    test = np.flatnonzero((split == part) & (site >= 0))
+    Z = np.zeros((len(test), np.atleast_2d(fitted.text_tf(T[:1])).shape[1]))
+    for k in range(K):
+        sel = site[test] == k
+        if sel.any():
+            Z[sel] = fitted.read(k, A[test[sel]])
+    Tc = fitted.text_tf(T[test])
+    # distinct candidate texts: identical embeddings count once
+    _, first, inv = np.unique(np.round(T[test], 6), axis=0, return_index=True, return_inverse=True)
+    out = align.retrieval(Z, Tc[first], inv.ravel())
+    per = []
+    for k in range(K):
+        sel = site[test] == k
+        if sel.sum() >= 5:
+            r = align.retrieval(Z[sel], Tc[first], inv.ravel()[sel])
+            per.append(r["i2t_R@1"])
+    out["site_mean_i2t_R@1"] = float(np.mean(per)) if per else float("nan")
+    out["site_min_i2t_R@1"] = float(np.min(per)) if per else float("nan")
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--features", required=True)
+    p.add_argument("--out", default="results.csv")
+    p.add_argument("--K", default="10")
+    p.add_argument("--alpha", default="0.5", help="Dirichlet label skew; inf = IID")
+    p.add_argument("--pairs", default="10", help="pairs per site (local selection) / per site on average (federated)")
+    p.add_argument("--site-variants", default="clean")
+    p.add_argument("--shift", default="0", help="strength of a random affine shift per site (0 = none)")
+    p.add_argument("--eps", default="inf")
+    p.add_argument("--delta", type=float, default=1e-5)
+    p.add_argument("--selection", default="random")
+    p.add_argument("--methods", default=",".join(federated.METHODS))
+    p.add_argument("--kind", default="cov,rot", help="map from the cross-moment: cov and/or rot")
+    p.add_argument("--seeds", default="0,1,2")
+    p.add_argument("--topics", type=int, default=20)
+    p.add_argument("--adim", type=int, default=256, help="federated PCA of the anchor (0 = off)")
+    p.add_argument("--tdim", type=int, default=256, help="PCA of the public text corpus (0 = off)")
+    p.add_argument("--shrink", default="0.3,1,3,1e6",
+                   help="whitening strength: covariance + shrink * mean eigenvalue; large = centring only")
+    a = p.parse_args(argv)
+
+    data = load(a.features)
+    split = data["split"]
+    lst = lambda s, f=str: [f(x) for x in s.split(",") if x != ""]  # noqa: E731
+    variants = lst(a.site_variants)
+    missing = [v for v in variants if v not in data["anchors"]]
+    if missing:
+        sys.exit(f"variants {missing} not in features (have {list(data['anchors'])})")
+    rows, t0 = [], time.time()
+    grid = itertools.product(lst(a.seeds, int), lst(a.K, int), lst(a.alpha, float), lst(a.shift, float))
+    for seed, K, alpha, shift in grid:
+        site, A, T, corpus = build(data, K, alpha, variants, shift, seed, a.topics, a.adim or None, a.tdim or None)
+        m_corpus = align.moments(corpus)
+        train = [np.flatnonzero((site == k) & (split == "train")) for k in range(K)]
+        # features used to choose pairs: each site's pool whitened with its own moments (shared frame)
+        sel_feats = [align.whitener(align.moments(A[ix]), 1.0)(A[ix]) for ix in train]
+        for n, how in itertools.product(lst(a.pairs, int), lst(a.selection)):
+            rng = np.random.default_rng(1000 * seed + n)
+            if how == "fed-typiclust":
+                pick = federated.select_federated(sel_feats, n * K, rng)
+            else:
+                pick = federated.select_local(sel_feats, [n] * K, rng, "random" if how == "random" else "typiclust")
+            sites = [federated.Site(A[ix], A[ix[p]], T[ix[p]]) for ix, p in zip(train, pick)]
+            n_pairs = int(sum(len(p) for p in pick))
+            for eps, method, kind, shrink in itertools.product(lst(a.eps, float), lst(a.methods), lst(a.kind),
+                                                               lst(a.shrink, float)):
+                if method in ("paper-rot", "ridge") and (kind != lst(a.kind)[0] or shrink != lst(a.shrink, float)[0]):
+                    continue  # no whitening and a fixed map form: run once
+                if method == "rotavg" and kind != lst(a.kind)[0]:
+                    continue  # always a rotation
+                fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
+                                       shrink, kind=kind)
+                r = evaluate(fitted, site, A, T, split, K, "test")
+                v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val").items()}
+                row = dict(seed=seed, K=K, alpha=alpha, shift=shift, variants="+".join(variants), pairs_per_site=n,
+                           n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink) | v | r
+                rows.append(row)
+                print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}), flush=True)
+    with open(a.out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"wrote {len(rows)} rows to {a.out} in {time.time() - t0:.0f}s", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
