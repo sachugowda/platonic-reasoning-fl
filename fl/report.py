@@ -11,7 +11,8 @@ KEY = ["K", "alpha", "shift", "variants", "pairs_per_site", "selection", "eps", 
 
 
 def best_by_val(d: pd.DataFrame, metric: str = "i2t_R@1") -> pd.DataFrame:
-    g = d.groupby(KEY + ["shrink"], dropna=False)[[f"val_{metric}", metric]].agg(["mean", "std"]).reset_index()
+    hp = ["shrink"] + (["anchor_weight"] if "anchor_weight" in d else [])
+    g = d.groupby(KEY + hp, dropna=False)[[f"val_{metric}", metric]].agg(["mean", "std"]).reset_index()
     g.columns = ["_".join(c).rstrip("_") for c in g.columns]
     i = g.groupby(KEY, dropna=False)[f"val_{metric}_mean"].idxmax()
     return g.loc[i]

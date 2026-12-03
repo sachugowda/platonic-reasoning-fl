@@ -114,6 +114,8 @@ def main(argv=None):
     p.add_argument("--topics", type=int, default=20)
     p.add_argument("--adim", type=int, default=256, help="federated PCA of the anchor (0 = off)")
     p.add_argument("--tdim", type=int, default=256, help="PCA of the public text corpus (0 = off)")
+    p.add_argument("--anchor-weight", default="1,4", help="pseudo-pair weight relative to real pairs (+anchor)")
+    p.add_argument("--clusters", type=int, default=64, help="centroids per side for +anchor")
     p.add_argument("--shrink", default="0.3,1,3,1e6",
                    help="whitening strength: covariance + shrink * mean eigenvalue; large = centring only")
     a = p.parse_args(argv)
@@ -142,17 +144,21 @@ def main(argv=None):
                 pick = federated.select_local(sel_feats, [n] * K, rng, "random" if how == "random" else "typiclust")
             sites = [federated.Site(A[ix], A[ix[p]], T[ix[p]]) for ix, p in zip(train, pick)]
             n_pairs = int(sum(len(p) for p in pick))
-            for eps, method, kind, shrink in itertools.product(lst(a.eps, float), lst(a.methods), lst(a.kind),
-                                                               lst(a.shrink, float)):
+            for eps, method, kind, shrink, aw in itertools.product(lst(a.eps, float), lst(a.methods), lst(a.kind),
+                                                                   lst(a.shrink, float), lst(a.anchor_weight, float)):
+                if not method.endswith("+anchor") and aw != lst(a.anchor_weight, float)[0]:
+                    continue
                 if method in ("paper-rot", "ridge") and (kind != lst(a.kind)[0] or shrink != lst(a.shrink, float)[0]):
                     continue  # no whitening and a fixed map form: run once
                 if method == "rotavg" and kind != lst(a.kind)[0]:
                     continue  # always a rotation
                 cfg = dict(seed=seed, K=K, alpha=alpha, shift=shift, variants="+".join(variants), pairs_per_site=n,
-                           n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink)
+                           n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink,
+                           anchor_weight=aw if method.endswith("+anchor") else 0.0)
                 try:
                     fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
-                                           shrink, kind=kind)
+                                           shrink, kind=kind, corpus=corpus, anchor_weight=aw,
+                                           n_clusters=a.clusters)
                     r = evaluate(fitted, site, A, T, split, K, "test")
                     v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val").items()}
                 except Exception:  # one bad setting must not lose the rest of the grid

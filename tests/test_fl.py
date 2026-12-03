@@ -118,3 +118,12 @@ def test_selection_returns_budgets(world):
     assert all(len(p) <= 6 and len(set(p)) == len(p) for p in loc)
     fed = federated.select_federated(feats, 30, rng)
     assert 0 < sum(len(p) for p in fed) <= 30
+
+
+def test_centroid_pseudo_pairs_help_with_one_pair_per_site(world):
+    sites, mc, ev = _site_data(world, n=1)
+    corpus = run.load(world)["corpus"].astype(float)
+    plain = run.evaluate(federated.fit("fedplato-global", sites, mc), *ev)["i2t_R@1"]
+    anch = run.evaluate(federated.fit("fedplato-global+anchor", sites, mc, corpus=corpus, n_clusters=30,
+                                      anchor_weight=4.0), *ev)["i2t_R@1"]
+    assert anch > plain

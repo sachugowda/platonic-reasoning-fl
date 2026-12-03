@@ -47,7 +47,8 @@ def _dp(eps, delta):
 
 
 def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, rng=None,
-        shrink=1.0, ridge_lam=1.0, kind="rot") -> Fitted:
+        shrink=1.0, ridge_lam=1.0, kind="rot", corpus=None, anchor_weight=1.0, n_clusters=64,
+        rounds=10, ot_reg=0.05) -> Fitted:
     rng = rng or np.random.default_rng(0)
     K = len(sites)
     sigma = _dp(eps, delta)
@@ -72,7 +73,9 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
 
     t_tf = align.whitener(m_corpus, shrink)
 
-    if method in ("fedplato-global", "rotavg"):
+    base = method.removesuffix("+anchor")
+    anchored = base != method
+    if method in ("fedplato-global", "rotavg") or base == "fedplato-global":
         a_tfs = [align.whitener(m_all, shrink)] * K
     elif method in ("fedplato-zca", "local"):
         a_tfs = [align.whitener(m, shrink) for m in m_sites]
@@ -81,7 +84,7 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
         m2 = align.merge([align.moments(f(s.A_pool)) for f, s in zip(stds, sites)])  # round 2
         g = align.whitener(m2, shrink)
         a_tfs = [f.then(g) for f in stds]
-    elif method == "fedplato-ot":
+    elif base == "fedplato-ot":
         g = align.whitener(m_all, shrink)
         a_tfs = [align.gaussian_ot(m, m_all, shrink).then(g) for m in m_sites]
     else:
@@ -92,10 +95,91 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
         return Fitted(a_tfs, [align.map_from_cross(M, kind) for M in Ms], t_tf)
     if method == "rotavg":
         return Fitted(a_tfs, align.polar(sum(align.polar(M) for M in Ms) / K), t_tf)
+    if anchored:
+        if corpus is None:
+            raise ValueError("anchored methods need the public text corpus")
+        B = anchored_map(sum(Ms), [f(s.A_pool) for f, s in zip(a_tfs, sites)], t_tf(corpus),
+                         n_pairs=sum(len(s.A_pairs) for s in sites), weight=anchor_weight, n_clusters=n_clusters,
+                         rounds=rounds, reg=ot_reg, kind=kind, rng=rng)
+        return Fitted(a_tfs, B, t_tf)
     return Fitted(a_tfs, align.map_from_cross(sum(Ms), kind), t_tf)
 
 
-METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedplato-global", "fedplato-zca", "fedplato-std", "fedplato-ot"]
+METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedplato-global", "fedplato-zca", "fedplato-std", "fedplato-ot",
+           "fedplato-global+anchor", "fedplato-ot+anchor"]
+
+
+# ----------------------------------------------------------------------------------------------
+# Anchored alignment from cluster centroids: pseudo-pairs without moving any item.
+# ----------------------------------------------------------------------------------------------
+
+
+def sinkhorn(C: np.ndarray, p: np.ndarray, q: np.ndarray, reg: float, iters: int = 300) -> np.ndarray:
+    """Entropic optimal-transport plan between histograms ``p`` and ``q`` for cost ``C``."""
+    K = np.exp(-(C - C.min()) / reg)
+    u = np.ones_like(p)
+    for _ in range(iters):
+        v = q / (K.T @ u + 1e-300)
+        u = p / (K @ v + 1e-300)
+    return u[:, None] * K * v[None]
+
+
+def kfed(feats: list[np.ndarray], k: int, rng, local_k: int | None = None, refine: int = 5):
+    """Federated k-means: local k-means per site, server clusters the weighted centroids, then a few
+    Lloyd rounds on per-cluster sums. Returns global centroids and their total masses."""
+    Zs = [align.unit(F) for F in feats]
+    cents, counts = [], []
+    for Z in Zs:
+        C, lab = kmeans(Z, min(local_k or k, len(Z)), rng)
+        cents.append(C)
+        counts.append(np.bincount(lab, minlength=len(C)))
+    G, _ = kmeans(np.concatenate(cents), k, rng, w=np.concatenate(counts).astype(float))
+    N = np.zeros(len(G))
+    for _ in range(refine + 1):
+        S, N = np.zeros_like(G), np.zeros(len(G))
+        for Z in Zs:
+            lab = (-2 * Z @ G.T + (G**2).sum(1)).argmin(1)
+            np.add.at(S, lab, Z)
+            N += np.bincount(lab, minlength=len(G))
+        G = np.where(N[:, None] > 0, S / np.maximum(N, 1)[:, None], G)
+    keep = N > 0
+    return G[keep], N[keep]
+
+
+_corpus_cache: dict = {}
+
+
+def _corpus_clusters(Tc: np.ndarray, k: int, rng, max_n: int = 20000):
+    key = (Tc.shape, round(float(Tc[:50].sum()), 6), k)
+    if key not in _corpus_cache:
+        X = Tc if len(Tc) <= max_n else Tc[np.random.default_rng(0).choice(len(Tc), max_n, replace=False)]
+        C, lab = kmeans(align.unit(X), k, np.random.default_rng(0))
+        _corpus_cache.clear()
+        _corpus_cache[key] = (C, np.bincount(lab, minlength=len(C)).astype(float))
+    return _corpus_cache[key]
+
+
+def anchored_map(M_pairs: np.ndarray, site_feats: list[np.ndarray], Tc: np.ndarray, n_pairs: int, weight: float,
+                 n_clusters: int, rounds: int, reg: float, kind: str, rng) -> np.ndarray:
+    """Real pairs plus pseudo-pairs between anchor and text *cluster centroids*.
+
+    Sites send only k-means centroids and counts of their (transformed) unlabeled features; the
+    server clusters the public text corpus the same way. Starting from the map fitted on the real
+    pairs, it alternates: transport the mapped anchor centroids onto the text centroids (entropic
+    OT with the clusters' masses as marginals), add the plan as pseudo-pairs to the real pair
+    statistic, refit. ``weight`` is the pseudo-pairs' total weight relative to the real pairs.
+    """
+    Ga, wa = kfed(site_feats, n_clusters, rng)
+    Gt, wt = _corpus_clusters(Tc, n_clusters, rng)
+    p, q = wa / wa.sum(), wt / wt.sum()
+    Ua, Ut = align.unit(Ga), align.unit(Gt)
+    B = align.map_from_cross(M_pairs, kind)
+    for _ in range(rounds):
+        Cost = 1 - align.unit(Ua @ B) @ Ut.T
+        P = sinkhorn(Cost, p, q, reg)
+        M_pseudo = Ua.T @ (P / P.sum()) @ Ut * (weight * max(n_pairs, 1))
+        B = align.map_from_cross(M_pairs + M_pseudo, kind)
+    return B
 
 
 # ----------------------------------------------------------------------------------------------
