@@ -103,14 +103,20 @@ METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedplato-global", "fedplato
 # ----------------------------------------------------------------------------------------------
 
 
-def typicality(X: np.ndarray, nn: int = 20) -> np.ndarray:
-    """Inverse mean distance to the ``nn`` nearest neighbours (TypiClust, Hacohen et al. 2022)."""
+def typicality(X: np.ndarray, nn: int = 20, block: int = 2048) -> np.ndarray:
+    """Inverse mean distance to the ``nn`` nearest neighbours (TypiClust, Hacohen et al. 2022).
+
+    Computed in row blocks so a large cluster never needs its full distance matrix in memory."""
     if len(X) <= 1:
         return np.ones(len(X))
     m = min(nn, len(X) - 1)
-    D = np.sqrt(np.clip((X**2).sum(1)[:, None] - 2 * X @ X.T + (X**2).sum(1)[None], 0, None))
-    np.fill_diagonal(D, np.inf)
-    return 1 / (np.sort(D, 1)[:, :m].mean(1) + 1e-8)
+    sq = (X**2).sum(1)
+    out = np.empty(len(X))
+    for i in range(0, len(X), block):
+        D = np.sqrt(np.clip(sq[i:i + block, None] - 2 * X[i:i + block] @ X.T + sq[None], 0, None))
+        D[np.arange(len(D)), np.arange(i, i + len(D))] = np.inf
+        out[i:i + block] = 1 / (np.partition(D, m - 1, 1)[:, :m].mean(1) + 1e-8)
+    return out
 
 
 def _prep(X):

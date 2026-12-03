@@ -18,6 +18,7 @@ import itertools
 import json
 import sys
 import time
+import traceback
 
 import numpy as np
 
@@ -124,7 +125,8 @@ def main(argv=None):
     missing = [v for v in variants if v not in data["anchors"]]
     if missing:
         sys.exit(f"variants {missing} not in features (have {list(data['anchors'])})")
-    rows, t0 = [], time.time()
+    t0, n_rows, writer = time.time(), 0, None
+    fout = open(a.out, "w", newline="")  # rows are written as they come, so a crash keeps them
     grid = itertools.product(lst(a.seeds, int), lst(a.K, int), lst(a.alpha, float), lst(a.shift, float))
     for seed, K, alpha, shift in grid:
         site, A, T, corpus = build(data, K, alpha, variants, shift, seed, a.topics, a.adim or None, a.tdim or None)
@@ -146,19 +148,28 @@ def main(argv=None):
                     continue  # no whitening and a fixed map form: run once
                 if method == "rotavg" and kind != lst(a.kind)[0]:
                     continue  # always a rotation
-                fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
-                                       shrink, kind=kind)
-                r = evaluate(fitted, site, A, T, split, K, "test")
-                v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val").items()}
-                row = dict(seed=seed, K=K, alpha=alpha, shift=shift, variants="+".join(variants), pairs_per_site=n,
-                           n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink) | v | r
-                rows.append(row)
+                cfg = dict(seed=seed, K=K, alpha=alpha, shift=shift, variants="+".join(variants), pairs_per_site=n,
+                           n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink)
+                try:
+                    fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
+                                           shrink, kind=kind)
+                    r = evaluate(fitted, site, A, T, split, K, "test")
+                    v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val").items()}
+                except Exception:  # one bad setting must not lose the rest of the grid
+                    print("FAILED", json.dumps(cfg), file=sys.stderr)
+                    traceback.print_exc()
+                    continue
+                row = cfg | v | r
+                if writer is None:
+                    writer = csv.DictWriter(fout, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                fout.flush()
+                n_rows += 1
                 print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}), flush=True)
-    with open(a.out, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
-    print(f"wrote {len(rows)} rows to {a.out} in {time.time() - t0:.0f}s", file=sys.stderr)
+        print(f"[{time.time() - t0:.0f}s] done seed={seed} K={K} alpha={alpha} shift={shift}", file=sys.stderr, flush=True)
+    fout.close()
+    print(f"wrote {n_rows} rows to {a.out} in {time.time() - t0:.0f}s", file=sys.stderr)
 
 
 if __name__ == "__main__":
