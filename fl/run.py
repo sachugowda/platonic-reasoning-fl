@@ -114,10 +114,10 @@ def main(argv=None):
     p.add_argument("--topics", type=int, default=20)
     p.add_argument("--adim", type=int, default=256, help="federated PCA of the anchor (0 = off)")
     p.add_argument("--tdim", type=int, default=256, help="PCA of the public text corpus (0 = off)")
-    p.add_argument("--anchor-weight", default="1,4", help="pseudo-pair weight relative to real pairs (+anchor)")
+    p.add_argument("--anchor-weight", default="1,4", help="pseudo-pair weight relative to real pairs (+anchor); KLOT weight alpha (fed-sotalign)")
     p.add_argument("--clusters", type=int, default=64, help="centroids per side for +anchor")
-    p.add_argument("--lr", default="0.3,3", help="learning rates tried for fedavg / fedprox (chosen on val)")
-    p.add_argument("--sgd-rounds", type=int, default=100, help="communication rounds for fedavg / fedprox")
+    p.add_argument("--lr", default="0.3,3", help="learning rates tried for fedavg / fedprox / fed-sotalign (chosen on val)")
+    p.add_argument("--sgd-rounds", type=int, default=100, help="communication rounds for fedavg / fedprox / fed-sotalign")
     p.add_argument("--shrink", default="0.3,1,3,1e6",
                    help="whitening strength: covariance + shrink * mean eigenvalue; large = centring only")
     a = p.parse_args(argv)
@@ -149,11 +149,12 @@ def main(argv=None):
             for eps, method, kind, shrink, aw, lr in itertools.product(
                     lst(a.eps, float), lst(a.methods), lst(a.kind), lst(a.shrink, float),
                     lst(a.anchor_weight, float), lst(a.lr, float)):
-                if not method.endswith("+anchor") and aw != lst(a.anchor_weight, float)[0]:
+                sot = method == "fed-sotalign"
+                if not (method.endswith("+anchor") or sot) and aw != lst(a.anchor_weight, float)[0]:
                     continue
-                if method not in ("fedavg", "fedprox") and lr != lst(a.lr, float)[0]:
+                if method not in ("fedavg", "fedprox", "fed-sotalign") and lr != lst(a.lr, float)[0]:
                     continue
-                if method in ("fedavg", "fedprox") and kind != lst(a.kind)[0]:
+                if method in ("fedavg", "fedprox", "fed-sotalign") and kind != lst(a.kind)[0]:
                     continue  # a trained map, not a rotation or cross-moment
                 if method in ("paper-rot", "ridge") and (kind != lst(a.kind)[0] or shrink != lst(a.shrink, float)[0]):
                     continue  # no whitening and a fixed map form: run once
@@ -161,8 +162,8 @@ def main(argv=None):
                     continue  # always a rotation
                 cfg = dict(seed=seed, K=K, alpha=alpha, shift=shift, variants="+".join(variants), pairs_per_site=n,
                            n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink,
-                           anchor_weight=aw if method.endswith("+anchor") else 0.0,
-                           lr=lr if method in ("fedavg", "fedprox") else 0.0)
+                           anchor_weight=aw if (method.endswith("+anchor") or sot) else 0.0,
+                           lr=lr if method in ("fedavg", "fedprox", "fed-sotalign") else 0.0)
                 try:
                     fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
                                            shrink, kind=kind, corpus=corpus, anchor_weight=aw,

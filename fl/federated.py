@@ -84,6 +84,21 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
                     local_steps=local_steps, mu=prox_mu if method == "fedprox" else 0.0, rng=rng)
         return Fitted([a_tf] * K, B, t_tf)
 
+    if method == "fed-sotalign":
+        # federated SOTAlign: a linear teacher from the pooled pairs (one secure sum, as ours without
+        # anchors), then FedAvg fine-tuning of the map with a pair loss plus a KL-of-OT-plans term on
+        # each site's unpaired anchors against public texts (Ndiaye et al. 2026, arXiv 2602.23353)
+        if corpus is None:
+            raise ValueError("fed-sotalign needs the public text corpus")
+        a_tf = align.whitener(m_all, shrink)
+        M = sum(align.privatize(align.cross(a_tf(s.A_pairs), t_tf(s.T_pairs)), sigma, rng) for s in sites)
+        R = align.polar(M)
+        Tc = t_tf(corpus)
+        neg = Tc[rng.choice(len(Tc), min(256, len(Tc)), replace=False)]
+        B = sot_map([(a_tf(s.A_pairs), t_tf(s.T_pairs), a_tf(s.A_pool)) for s in sites], R, neg, Tc,
+                    alpha=anchor_weight, lr=lr, rounds=sgd_rounds, local_steps=local_steps, rng=rng)
+        return Fitted([a_tf] * K, B, t_tf)
+
     base = method.removesuffix("+anchor")
     anchored = base != method
     if method in ("fedplato-global", "rotavg") or base in ("fedplato-global", "central"):
@@ -119,8 +134,9 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
     return Fitted(a_tfs, align.map_from_cross(sum(Ms), kind), t_tf)
 
 
-METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedavg", "fedprox", "fedplato-global", "fedplato-zca",
-           "fedplato-std", "fedplato-ot", "fedplato-global+anchor", "fedplato-ot+anchor", "central+anchor"]
+METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedavg", "fedprox", "fed-sotalign", "fedplato-global",
+           "fedplato-zca", "fedplato-std", "fedplato-ot", "fedplato-global+anchor", "fedplato-ot+anchor",
+           "central+anchor"]
 
 
 # ----------------------------------------------------------------------------------------------
@@ -156,7 +172,57 @@ def sgd_map(site_pairs: list[tuple[np.ndarray, np.ndarray]], negatives: np.ndarr
                 grad = A.T @ (P @ C) / (tau * n) + wd * Bl + mu * (Bl - B)
                 Bl -= lr * grad
             locals_.append(Bl)
-        B = sum(wi * Bl for wi, Bl in zip(w, locals_)) / w.sum()
+        B_new = sum(wi * Bl for wi, Bl in zip(w, locals_)) / w.sum()
+        if not np.isfinite(B_new).all():
+            break  # diverged (learning rate too large): keep the last finite map
+        B = B_new
+    return B
+
+
+def sot_map(site_data: list[tuple[np.ndarray, np.ndarray, np.ndarray]], R: np.ndarray, negatives: np.ndarray,
+            Tc: np.ndarray, alpha: float, lr: float, rounds: int, local_steps: int, rng, tau: float = 0.07,
+            eps: float = 0.05, eps_t: float = 0.05, batch: int = 64, wd: float = 1e-4) -> np.ndarray:
+    """Federated SOTAlign on a linear map ``B`` (image -> text), started at the teacher ``R``.
+
+    Local loss = InfoNCE on the site's pairs (public-corpus negatives, as in ``sgd_map``)
+    + ``alpha`` * KLOT: on a batch of the site's unpaired anchors and a batch of public texts, the
+    entropic OT plan of the student affinities ``K = A B T^T`` is pulled towards the plan of the
+    teacher affinities ``K* = A R T^T``. As in SOTAlign (Thm 5.1) the gradient with respect to ``K`` is
+    ``(OT_eps(K) - OT_eps_t(K*)) / eps_t``, so no back-propagation through Sinkhorn is needed. Inputs
+    are unit vectors, so ``K`` is the cosine affinity while ``B`` stays near a rotation. FedAvg rounds.
+    """
+    N = align.unit(negatives)
+    data = [(align.unit(A), align.unit(T), align.unit(U)) for A, T, U in site_data if len(U)]
+    w = np.array([max(len(A), 1) for A, _, _ in data], dtype=float)
+    B = R.copy()
+    for _ in range(rounds):
+        locals_ = []
+        for A, T, U in data:
+            Bl = B.copy()
+            for _ in range(local_steps):
+                grad = wd * Bl
+                if len(A):
+                    C = np.concatenate([T, N])
+                    n = len(A)
+                    S = (A @ Bl) @ C.T / tau
+                    P = np.exp(S - S.max(1, keepdims=True))
+                    P /= P.sum(1, keepdims=True)
+                    P[np.arange(n), np.arange(n)] -= 1
+                    grad = grad + A.T @ (P @ C) / (tau * n)
+                if alpha > 0:
+                    Ub = U[rng.choice(len(U), min(batch, len(U)), replace=False)]
+                    Tb = align.unit(Tc[rng.choice(len(Tc), len(Ub), replace=False)])
+                    m = np.full(len(Ub), 1 / len(Ub))
+                    Ps = sinkhorn(-(Ub @ Bl) @ Tb.T, m, m, eps, iters=100)
+                    Pt = sinkhorn(-(Ub @ R) @ Tb.T, m, m, eps_t, iters=100)
+                    G = (Ps / Ps.sum() - Pt / Pt.sum()) / eps_t
+                    grad = grad + alpha * Ub.T @ G @ Tb
+                Bl -= lr * grad
+            locals_.append(Bl)
+        B_new = sum(wi * Bl for wi, Bl in zip(w, locals_)) / w.sum()
+        if not np.isfinite(B_new).all():
+            break
+        B = B_new
     return B
 
 

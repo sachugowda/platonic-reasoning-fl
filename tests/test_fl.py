@@ -137,3 +137,19 @@ def test_fedavg_learns_and_central_anchor_runs(world):
     assert fa > 0.2  # far above chance (1/1000)
     ca = run.evaluate(federated.fit("central+anchor", sites, mc, corpus=corpus, n_clusters=30), *ev)["i2t_R@1"]
     assert ca > 0.5
+
+
+def test_fed_sotalign_runs_and_keeps_teacher_quality(world):
+    sites, mc, ev = _site_data(world, n=5)
+    corpus = run.load(world)["corpus"].astype(float)
+    teacher = run.evaluate(federated.fit("fedplato-global", sites, mc), *ev)["i2t_R@1"]
+    sot = run.evaluate(federated.fit("fed-sotalign", sites, mc, corpus=corpus, lr=0.1, sgd_rounds=10,
+                                     anchor_weight=1.0, rng=np.random.default_rng(0)), *ev)["i2t_R@1"]
+    assert sot > 0.5 * teacher > 0
+
+
+def test_sgd_stops_before_diverging(world):
+    sites, mc, ev = _site_data(world, n=5)
+    corpus = run.load(world)["corpus"].astype(float)
+    f = federated.fit("fedavg", sites, mc, corpus=corpus, lr=1e6, sgd_rounds=20, rng=np.random.default_rng(0))
+    assert np.isfinite(f.B).all()
