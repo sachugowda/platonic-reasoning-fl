@@ -116,6 +116,8 @@ def main(argv=None):
     p.add_argument("--tdim", type=int, default=256, help="PCA of the public text corpus (0 = off)")
     p.add_argument("--anchor-weight", default="1,4", help="pseudo-pair weight relative to real pairs (+anchor); KLOT weight alpha (fed-sotalign)")
     p.add_argument("--clusters", type=int, default=64, help="centroids per side for +anchor")
+    p.add_argument("--ot-reg", type=float, default=0.05, help="entropic regularisation of the centroid OT (+anchor)")
+    p.add_argument("--anchor-rounds", type=int, default=10, help="alternating refits of the pseudo-pairs (+anchor)")
     p.add_argument("--lr", default="0.3,3", help="learning rates tried for fedavg / fedprox / fed-sotalign (chosen on val)")
     p.add_argument("--sgd-rounds", type=int, default=100, help="communication rounds for fedavg / fedprox / fed-sotalign")
     p.add_argument("--shrink", default="0.3,1,3,1e6",
@@ -163,11 +165,13 @@ def main(argv=None):
                 cfg = dict(seed=seed, K=K, alpha=alpha, shift=shift, variants="+".join(variants), pairs_per_site=n,
                            n_pairs=n_pairs, selection=how, eps=eps, method=method, kind=kind, shrink=shrink,
                            anchor_weight=aw if (method.endswith("+anchor") or sot) else 0.0,
-                           lr=lr if method in ("fedavg", "fedprox", "fed-sotalign", "fedplato+sot") else 0.0, sgd_rounds=a.sgd_rounds)
+                           lr=lr if method in ("fedavg", "fedprox", "fed-sotalign", "fedplato+sot") else 0.0, sgd_rounds=a.sgd_rounds,
+                           clusters=a.clusters, ot_reg=a.ot_reg, anchor_rounds=a.anchor_rounds)
                 try:
                     fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
                                            shrink, kind=kind, corpus=corpus, anchor_weight=aw,
-                                           n_clusters=a.clusters, lr=lr, sgd_rounds=a.sgd_rounds)
+                                           n_clusters=a.clusters, lr=lr, sgd_rounds=a.sgd_rounds,
+                                           ot_reg=a.ot_reg, rounds=a.anchor_rounds)
                     r = evaluate(fitted, site, A, T, split, K, "test")
                     v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val").items()}
                 except Exception:  # one bad setting must not lose the rest of the grid
