@@ -84,6 +84,16 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
                     local_steps=local_steps, mu=prox_mu if method == "fedprox" else 0.0, rng=rng)
         return Fitted([a_tf] * K, B, t_tf)
 
+    if method == "fedplato+sot":
+        # hybrid: our one-round anchored map (pseudo-pair weight 1) is the teacher and the starting point
+        # of federated SOTAlign's fine-tuning; anchor_weight is the KLOT weight, as for fed-sotalign
+        f0 = fit("fedplato-global+anchor", sites, m_corpus, eps, delta, rng, shrink, kind="rot", corpus=corpus,
+                 anchor_weight=1.0, n_clusters=n_clusters, rounds=rounds, ot_reg=ot_reg)
+        a_tf = f0.site_tf[0]
+        Fm, Gm = sot_map([(a_tf(s.A_pairs), t_tf(s.T_pairs), a_tf(s.A_pool)) for s in sites], f0.B, t_tf(corpus),
+                         alpha=anchor_weight, lr=lr, rounds=sgd_rounds, local_steps=local_steps, rng=rng)
+        return Fitted([a_tf] * K, Fm, t_tf.then(Affine(np.zeros(Gm.shape[0]), Gm)))
+
     if method == "fed-sotalign":
         # federated SOTAlign: linear teacher on the pooled pairs (one secure sum; with the whitening of
         # both sides this is a regularised CCA, without it Procrustes: the paper's two closed-form
@@ -132,7 +142,7 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
     return Fitted(a_tfs, align.map_from_cross(sum(Ms), kind), t_tf)
 
 
-METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedavg", "fedprox", "fed-sotalign", "fedplato-global",
+METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedavg", "fedprox", "fed-sotalign", "fedplato+sot", "fedplato-global",
            "fedplato-zca", "fedplato-std", "fedplato-ot", "fedplato-global+anchor", "fedplato-ot+anchor",
            "central+anchor"]
 

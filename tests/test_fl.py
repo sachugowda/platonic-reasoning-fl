@@ -171,3 +171,11 @@ def test_log_sinkhorn_is_bistochastic():
     K = np.random.default_rng(0).uniform(-1, 1, (6, 6))
     P = federated._log_sinkhorn(K, 0.05, 500)
     assert np.allclose(P.sum(0), 1, atol=1e-3) and np.allclose(P.sum(1), 1, atol=1e-3)
+
+
+def test_hybrid_runs(world):
+    sites, mc, ev = _site_data(world, n=5)
+    corpus = run.load(world)["corpus"].astype(float)
+    f = federated.fit("fedplato+sot", sites, mc, corpus=corpus, lr=1e-3, sgd_rounds=3, anchor_weight=1e-3,
+                      rng=np.random.default_rng(0))
+    assert run.evaluate(f, *ev)["i2t_R@1"] > 0
