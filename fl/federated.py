@@ -85,19 +85,17 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
         return Fitted([a_tf] * K, B, t_tf)
 
     if method == "fed-sotalign":
-        # federated SOTAlign: a linear teacher from the pooled pairs (one secure sum, as ours without
-        # anchors), then FedAvg fine-tuning of the map with a pair loss plus a KL-of-OT-plans term on
-        # each site's unpaired anchors against public texts (SOTAlign, arXiv 2602.23353)
+        # federated SOTAlign: linear teacher on the pooled pairs (one secure sum; with the whitening of
+        # both sides this is a regularised CCA, without it Procrustes: the paper's two closed-form
+        # teachers), then linear layers trained with SigLIP + KLOT and averaged by FedAvg (see sot_map)
         if corpus is None:
             raise ValueError("fed-sotalign needs the public text corpus")
         a_tf = align.whitener(m_all, shrink)
         M = sum(align.privatize(align.cross(a_tf(s.A_pairs), t_tf(s.T_pairs)), sigma, rng) for s in sites)
         R = align.polar(M)
-        Tc = t_tf(corpus)
-        neg = Tc[rng.choice(len(Tc), min(256, len(Tc)), replace=False)]
-        B = sot_map([(a_tf(s.A_pairs), t_tf(s.T_pairs), a_tf(s.A_pool)) for s in sites], R, neg, Tc,
-                    alpha=anchor_weight, lr=lr, rounds=sgd_rounds, local_steps=local_steps, rng=rng)
-        return Fitted([a_tf] * K, B, t_tf)
+        Fm, Gm = sot_map([(a_tf(s.A_pairs), t_tf(s.T_pairs), a_tf(s.A_pool)) for s in sites], R, t_tf(corpus),
+                         alpha=anchor_weight, lr=lr, rounds=sgd_rounds, local_steps=local_steps, rng=rng)
+        return Fitted([a_tf] * K, Fm, t_tf.then(Affine(np.zeros(Gm.shape[0]), Gm)))
 
     base = method.removesuffix("+anchor")
     anchored = base != method
@@ -179,51 +177,96 @@ def sgd_map(site_pairs: list[tuple[np.ndarray, np.ndarray]], negatives: np.ndarr
     return B
 
 
-def sot_map(site_data: list[tuple[np.ndarray, np.ndarray, np.ndarray]], R: np.ndarray, negatives: np.ndarray,
-            Tc: np.ndarray, alpha: float, lr: float, rounds: int, local_steps: int, rng, tau: float = 0.07,
-            eps: float = 0.05, eps_t: float = 0.05, batch: int = 64, wd: float = 1e-4) -> np.ndarray:
-    """Federated SOTAlign on a linear map ``B`` (image -> text), started at the teacher ``R``.
+def _log_sinkhorn(K: np.ndarray, eps: float, iters: int = 100) -> np.ndarray:
+    """Entropic OT plan with unit row and column sums (as SOTAlign's Pi_n) for affinity ``K``.
 
-    Local loss = InfoNCE on the site's pairs (public-corpus negatives, as in ``sgd_map``)
-    + ``alpha`` * KLOT: on a batch of the site's unpaired anchors and a batch of public texts, the
-    entropic OT plan of the student affinities ``K = A B T^T`` is pulled towards the plan of the
-    teacher affinities ``K* = A R T^T``. As in SOTAlign (Thm 5.1) the gradient with respect to ``K`` is
-    ``(OT_eps(K) - OT_eps_t(K*)) / eps_t``, so no back-propagation through Sinkhorn is needed. Inputs
-    are unit vectors, so ``K`` is the cosine affinity while ``B`` stays near a rotation. FedAvg rounds.
+    Cosine affinities lie in [-1, 1], so with eps >= 0.005 the kernel ``exp((K - max K) / eps)`` stays
+    above 1e-174 and plain matrix scaling is stable in float64 (and much faster than log-domain)."""
+    E = np.exp((K - K.max()) / eps)
+    u = np.ones(len(K))
+    for _ in range(iters):
+        v = 1.0 / (E.T @ u)
+        u = 1.0 / (E @ v)
+    return u[:, None] * E * v[None, :]
+
+
+def _cos_grad(X: np.ndarray, Y: np.ndarray, G: np.ndarray):
+    """Cosine affinity ``K`` of the rows of ``X``, ``Y`` and the gradients of ``<G, K>`` w.r.t. ``X`` and ``Y``."""
+    nx = np.linalg.norm(X, axis=1, keepdims=True) + 1e-12
+    ny = np.linalg.norm(Y, axis=1, keepdims=True) + 1e-12
+    Xn, Yn = X / nx, Y / ny
+    K = Xn @ Yn.T
+    gX = (G @ Yn - (G * K).sum(1, keepdims=True) * Xn) / nx
+    gY = (G.T @ Xn - (G * K).sum(0)[:, None] * Yn) / ny
+    return K, gX, gY
+
+
+def sot_map(site_data: list[tuple[np.ndarray, np.ndarray, np.ndarray]], R: np.ndarray, Tc: np.ndarray,
+            alpha: float, lr: float, rounds: int, local_steps: int, rng, eps: float = 0.05, eps_t: float = 0.01,
+            batch: int = 128, wd: float = 1e-5, sinkhorn_iters: int = 100):
+    """Federated SOTAlign (Roschmann, Krzakala et al., ICML 2026; arXiv 2602.23353), linear alignment layers.
+
+    As in the paper (Alg. 1, Sec. 6, App. A.1): linear layers ``f`` (image) and ``g`` (text) into a
+    shared space, a linear teacher ``R`` fitted on the pairs, and the loss
+    ``SigLIP(cos(f(A), g(B)), I) + alpha * KLOT(K || K*)`` where, on a batch of unpaired images and
+    texts, ``K = cos(f(X), g(Y))``, ``K* = cos(X R, Y)`` and ``KLOT = KL(OT_eps_t(K*) || OT_eps(K))``
+    with gradient ``(OT_eps(K) - OT_eps_t(K*)) / eps`` (Thm 5.1). SigLIP logit scale and bias start at
+    20 and -10 and are learned; LION optimizer; eps = 0.05, eps_t = 0.01, 100 Sinkhorn iterations.
+
+    Federated adaptation: each site uses its own pairs and its own unpaired images; unpaired texts come
+    from the public corpus; sites take ``local_steps`` LION steps (optimizer state kept per site) and
+    the server averages ``f``, ``g`` and the logit parameters each round, weighted by pair count.
+    Differences from the paper, forced by the setting: a few pairs per site instead of 10k pairs,
+    a constant learning rate, smaller batches, and ``f`` starts at the teacher and ``g`` at the identity.
+    Returns ``(F, G)``.
     """
-    N = align.unit(negatives)
-    data = [(align.unit(A), align.unit(T), align.unit(U)) for A, T, U in site_data if len(U)]
+    data = [(A, T, U) for A, T, U in site_data if len(U)]
     w = np.array([max(len(A), 1) for A, _, _ in data], dtype=float)
-    B = R.copy()
+    F, Gm = R.copy(), np.eye(R.shape[1])
+    s, b = 20.0, -10.0
+    state = [dict(mF=0 * F, mG=0 * Gm, ms=0.0, mb=0.0) for _ in data]
+    b1, b2 = 0.9, 0.99
+
+    def lion(p, g, m, key, st):
+        c = b1 * m + (1 - b1) * g
+        st[key] = b2 * m + (1 - b2) * g
+        return p - lr * (np.sign(c) + wd * p)
+
     for _ in range(rounds):
-        locals_ = []
-        for A, T, U in data:
-            Bl = B.copy()
+        locs = []
+        for (A, T, U), st in zip(data, state):
+            Fl, Gl, sl, bl = F.copy(), Gm.copy(), s, b
             for _ in range(local_steps):
-                grad = wd * Bl
-                if len(A):
-                    C = np.concatenate([T, N])
+                gF, gG, gs, gb = 0 * Fl, 0 * Gl, 0.0, 0.0
+                if len(A) > 0:  # SigLIP on the site's pairs
                     n = len(A)
-                    S = (A @ Bl) @ C.T / tau
-                    P = np.exp(S - S.max(1, keepdims=True))
-                    P /= P.sum(1, keepdims=True)
-                    P[np.arange(n), np.arange(n)] -= 1
-                    grad = grad + A.T @ (P @ C) / (tau * n)
-                if alpha > 0:
-                    Ub = U[rng.choice(len(U), min(batch, len(U)), replace=False)]
-                    Tb = align.unit(Tc[rng.choice(len(Tc), len(Ub), replace=False)])
-                    m = np.full(len(Ub), 1 / len(Ub))
-                    Ps = sinkhorn(-(Ub @ Bl) @ Tb.T, m, m, eps, iters=100)
-                    Pt = sinkhorn(-(Ub @ R) @ Tb.T, m, m, eps_t, iters=100)
-                    G = (Ps / Ps.sum() - Pt / Pt.sum()) / eps_t
-                    grad = grad + alpha * Ub.T @ G @ Tb
-                Bl -= lr * grad
-            locals_.append(Bl)
-        B_new = sum(wi * Bl for wi, Bl in zip(w, locals_)) / w.sum()
-        if not np.isfinite(B_new).all():
-            break
-        B = B_new
-    return B
+                    Kp, _, _ = _cos_grad(A @ Fl, T @ Gl, np.zeros((n, n)))
+                    Y = 2 * np.eye(n) - 1
+                    sig = 1 / (1 + np.exp(-(sl * Kp + bl)))
+                    dlogit = (sig - (Y > 0)) / n  # d/dlogit of mean_i sum_j log(1 + exp(-y z))
+                    _, gX, gY = _cos_grad(A @ Fl, T @ Gl, sl * dlogit)
+                    gF, gG = gF + A.T @ gX, gG + T.T @ gY
+                    gs, gb = (dlogit * Kp).sum(), dlogit.sum()
+                if alpha > 0:  # KLOT on unpaired images of the site and public texts
+                    m = min(batch, len(U))
+                    X = U[rng.choice(len(U), m, replace=False)]
+                    Yb = Tc[rng.choice(len(Tc), m, replace=False)]
+                    Kt = align.unit(X @ R) @ align.unit(Yb).T
+                    Ks, _, _ = _cos_grad(X @ Fl, Yb @ Gl, np.zeros((m, m)))
+                    G = (_log_sinkhorn(Ks, eps, sinkhorn_iters) - _log_sinkhorn(Kt, eps_t, sinkhorn_iters)) / eps
+                    _, gX, gY = _cos_grad(X @ Fl, Yb @ Gl, alpha * G)
+                    gF, gG = gF + X.T @ gX, gG + Yb.T @ gY
+                Fl = lion(Fl, gF, st["mF"], "mF", st)
+                Gl = lion(Gl, gG, st["mG"], "mG", st)
+                sl = float(lion(np.array(sl), gs, st["ms"], "ms", st))
+                bl = float(lion(np.array(bl), gb, st["mb"], "mb", st))
+            locs.append((Fl, Gl, sl, bl))
+        tot = w.sum()
+        F = sum(wi * l[0] for wi, l in zip(w, locs)) / tot
+        Gm = sum(wi * l[1] for wi, l in zip(w, locs)) / tot
+        s = float(sum(wi * l[2] for wi, l in zip(w, locs)) / tot)
+        b = float(sum(wi * l[3] for wi, l in zip(w, locs)) / tot)
+    return F, Gm
 
 
 # ----------------------------------------------------------------------------------------------

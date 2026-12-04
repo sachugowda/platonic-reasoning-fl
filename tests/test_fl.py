@@ -143,7 +143,7 @@ def test_fed_sotalign_runs_and_keeps_teacher_quality(world):
     sites, mc, ev = _site_data(world, n=5)
     corpus = run.load(world)["corpus"].astype(float)
     teacher = run.evaluate(federated.fit("fedplato-global", sites, mc), *ev)["i2t_R@1"]
-    sot = run.evaluate(federated.fit("fed-sotalign", sites, mc, corpus=corpus, lr=0.1, sgd_rounds=10,
+    sot = run.evaluate(federated.fit("fed-sotalign", sites, mc, corpus=corpus, lr=1e-3, sgd_rounds=10,
                                      anchor_weight=1.0, rng=np.random.default_rng(0)), *ev)["i2t_R@1"]
     assert sot > 0.5 * teacher > 0
 
@@ -153,3 +153,21 @@ def test_sgd_stops_before_diverging(world):
     corpus = run.load(world)["corpus"].astype(float)
     f = federated.fit("fedavg", sites, mc, corpus=corpus, lr=1e6, sgd_rounds=20, rng=np.random.default_rng(0))
     assert np.isfinite(f.B).all()
+
+
+def test_cosine_gradient_matches_finite_differences():
+    rng = np.random.default_rng(0)
+    X, Y, G = rng.normal(size=(4, 3)), rng.normal(size=(5, 3)), rng.normal(size=(4, 5))
+    K, gX, gY = federated._cos_grad(X, Y, G)
+    f = lambda X_, Y_: (G * federated._cos_grad(X_, Y_, G)[0]).sum()  # noqa: E731
+    h = 1e-6
+    E = np.zeros_like(X); E[1, 2] = h
+    assert abs((f(X + E, Y) - f(X - E, Y)) / (2 * h) - gX[1, 2]) < 1e-6
+    E = np.zeros_like(Y); E[3, 0] = h
+    assert abs((f(X, Y + E) - f(X, Y - E)) / (2 * h) - gY[3, 0]) < 1e-6
+
+
+def test_log_sinkhorn_is_bistochastic():
+    K = np.random.default_rng(0).uniform(-1, 1, (6, 6))
+    P = federated._log_sinkhorn(K, 0.05, 500)
+    assert np.allclose(P.sum(0), 1, atol=1e-3) and np.allclose(P.sum(1), 1, atol=1e-3)
