@@ -99,7 +99,7 @@ def read_captions_csv(path: str, images_dir: str, limit: int | None, n_val=1014,
     return rows
 
 
-def anchor_features(paths, variant, model_id, bs, workers, device):
+def anchor_features(paths, variant, model_id, bs, workers, device, max_side=0):
     import torch
     from PIL import Image
     from torch.utils.data import DataLoader, Dataset
@@ -115,6 +115,8 @@ def anchor_features(paths, variant, model_id, bs, workers, device):
 
         def __getitem__(self, i):
             img = Image.open(paths[i]).convert("RGB")
+            if max_side:  # large scans (e.g. 2048 px X-rays): shrink first, so corruptions match Flickr's scale
+                img.thumbnail((max_side, max_side))
             img = corrupt(img, variant, np.random.default_rng(i))
             return proc(images=img, return_tensors="pt")["pixel_values"][0]
 
@@ -126,7 +128,7 @@ def anchor_features(paths, variant, model_id, bs, workers, device):
     return np.concatenate(out).astype(np.float16)
 
 
-def text_features(texts, model_id, subfolder, bs, device):
+def text_features(texts, model_id, subfolder, bs, device, max_length=64):
     import torch
     from transformers import AutoModel, AutoTokenizer
 
@@ -136,7 +138,7 @@ def text_features(texts, model_id, subfolder, bs, device):
     out = []
     with torch.inference_mode():
         for i in range(0, len(texts), bs):
-            b = tok(texts[i:i + bs], return_tensors="pt", truncation=True, max_length=64, padding=True).to(device)
+            b = tok(texts[i:i + bs], return_tensors="pt", truncation=True, max_length=max_length, padding=True).to(device)
             out.append(model(**b).last_hidden_state[:, 0].float().cpu().numpy())
     return np.concatenate(out).astype(np.float16)
 
@@ -155,6 +157,8 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=0, help="use a random subset of images (debugging)")
     p.add_argument("--bs", type=int, default=128)
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--max-side", type=int, default=0, help="shrink images to this longest side first (0 = off)")
+    p.add_argument("--max-length", type=int, default=64, help="text tokens kept (radiology reports: 128)")
     a = p.parse_args(argv)
 
     import torch
@@ -170,14 +174,14 @@ def main(argv=None):
     split = np.array([r[1] for r in rows])
     out = {"split": split}
     t0 = time.time()
-    out["text"] = text_features([r[2][0] for r in rows], a.text, a.text_subfolder, 256, device)
+    out["text"] = text_features([r[2][0] for r in rows], a.text, a.text_subfolder, 256, device, a.max_length)
     if not a.no_corpus:
         corpus = [c for r in rows if r[1] == "train" for c in r[2]]
-        out["corpus"] = text_features(corpus, a.text, a.text_subfolder, 256, device)
+        out["corpus"] = text_features(corpus, a.text, a.text_subfolder, 256, device, a.max_length)
     print(f"text done in {time.time() - t0:.0f}s", flush=True)
     for v in a.variants.split(","):
         t0 = time.time()
-        out[f"anchor__{v}"] = anchor_features(paths, v, a.anchor, a.bs, a.workers, device)
+        out[f"anchor__{v}"] = anchor_features(paths, v, a.anchor, a.bs, a.workers, device, a.max_side)
         print(f"anchor {v} done in {time.time() - t0:.0f}s", flush=True)
         np.savez(a.out, **out)  # save after each variant, in case the session ends
     json.dump({"anchor": a.anchor, "text": a.text, "text_subfolder": a.text_subfolder, "variants": a.variants,
