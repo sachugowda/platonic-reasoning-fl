@@ -58,7 +58,7 @@ def read_karpathy(path: str, images_dir: str, limit: int | None):
         if fp is None:
             continue
         split = {"restval": "train"}.get(m["split"], m["split"])
-        rows.append((fp, split, [s["raw"].strip() for s in m["sentences"]]))
+        rows.append((fp, split, [s["raw"].strip() for s in m["sentences"]], int(m.get("label", -1))))
     print(f"{len(rows)} images found ({len(meta) - len(rows)} listed in the JSON but missing)", flush=True)
     if limit:
         keep = np.random.default_rng(0).permutation(len(rows))
@@ -173,6 +173,8 @@ def main(argv=None):
     paths = [r[0] for r in rows]
     split = np.array([r[1] for r in rows])
     out = {"split": split}
+    if any(len(r) > 3 and r[3] >= 0 for r in rows):  # optional coarse labels (IU X-ray: normal / abnormal)
+        out["label"] = np.array([r[3] if len(r) > 3 else -1 for r in rows], dtype=np.int64)
     t0 = time.time()
     out["text"] = text_features([r[2][0] for r in rows], a.text, a.text_subfolder, 256, device, a.max_length)
     if not a.no_corpus:

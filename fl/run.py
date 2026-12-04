@@ -30,6 +30,7 @@ def load(path: str) -> dict:
     out = {"anchors": {k.split("__", 1)[1]: z[k] for k in z.files if k.startswith("anchor__")},
            "text": z["text"], "split": z["split"].astype(str)}
     out["corpus"] = z["corpus"] if "corpus" in z.files else out["text"][out["split"] == "train"]
+    out["label"] = z["label"] if "label" in z.files else None
     return out
 
 
@@ -74,7 +75,7 @@ def build(data: dict, K: int, alpha: float, variants: list[str], shift: float, s
     return site, A, T, corpus
 
 
-def evaluate(fitted, site, A, T, split, K, part="test") -> dict:
+def evaluate(fitted, site, A, T, split, K, part="test", label=None) -> dict:
     test = np.flatnonzero((split == part) & (site >= 0))
     Z = np.zeros((len(test), np.atleast_2d(fitted.text_tf(T[:1])).shape[1]))
     for k in range(K):
@@ -85,6 +86,13 @@ def evaluate(fitted, site, A, T, split, K, part="test") -> dict:
     # distinct candidate texts: identical embeddings count once
     _, first, inv = np.unique(np.round(T[test], 6), axis=0, return_index=True, return_inverse=True)
     out = align.retrieval(Z, Tc[first], inv.ravel())
+    if label is not None:  # does the top retrieved report have the same coarse label as the query's study?
+        lab_q, lab_t = label[test], label[test][first]
+        S = align.unit(Z) @ align.unit(Tc[first]).T
+        for k in (1, 5):
+            top = np.argsort(-S, 1)[:, :k]
+            out[f"i2t_label@{k}"] = float((lab_t[top] == lab_q[:, None]).mean())
+        out["label_chance"] = float(max(lab_q.mean(), 1 - lab_q.mean()))
     per = []
     for k in range(K):
         sel = site[test] == k
@@ -172,8 +180,8 @@ def main(argv=None):
                                            shrink, kind=kind, corpus=corpus, anchor_weight=aw,
                                            n_clusters=a.clusters, lr=lr, sgd_rounds=a.sgd_rounds,
                                            ot_reg=a.ot_reg, rounds=a.anchor_rounds)
-                    r = evaluate(fitted, site, A, T, split, K, "test")
-                    v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val").items()}
+                    r = evaluate(fitted, site, A, T, split, K, "test", data["label"])
+                    v = {f"val_{k}": x for k, x in evaluate(fitted, site, A, T, split, K, "val", data["label"]).items()}
                 except Exception:  # one bad setting must not lose the rest of the grid
                     print("FAILED", json.dumps(cfg), file=sys.stderr)
                     traceback.print_exc()

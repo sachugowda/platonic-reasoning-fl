@@ -36,7 +36,9 @@ def build(reports: str, projections: str, test=0.1, val=0.1, seed=0) -> list[dic
             uid = row["uid"]
             text = clean(" ".join(clean(row.get(k, "")) for k in ("findings", "impression")))
             if uid in frontal and len(text) >= 10:
-                items.append({"uid": uid, "filename": frontal[uid], "sentences": [{"raw": text}]})
+                # coarse label for a label-match metric: 0 = normal study, 1 = any finding ("Problems" column)
+                label = int(row.get("Problems", "").strip().lower() != "normal")
+                items.append({"uid": uid, "filename": frontal[uid], "sentences": [{"raw": text}], "label": label})
     items.sort(key=lambda m: int(m["uid"]) if m["uid"].isdigit() else m["uid"])
     perm = np.random.default_rng(seed).permutation(len(items))
     n_test, n_val = int(round(test * len(items))), int(round(val * len(items)))
@@ -58,7 +60,9 @@ def main(argv=None):
     json.dump({"images": items}, open(a.out, "w"))
     counts = {s: sum(m["split"] == s for m in items) for s in ("train", "val", "test")}
     distinct = len({m["sentences"][0]["raw"] for m in items})
-    print(f"{len(items)} studies with a frontal image and a report ({distinct} distinct reports): {counts}")
+    abnormal = sum(m["label"] for m in items)
+    print(f"{len(items)} studies with a frontal image and a report ({distinct} distinct reports, "
+          f"{abnormal} abnormal): {counts}")
 
 
 if __name__ == "__main__":
