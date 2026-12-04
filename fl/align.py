@@ -173,18 +173,21 @@ def privatize(S: np.ndarray, sigma: float, rng: np.random.Generator, symmetric: 
 def retrieval(Z: np.ndarray, Tc: np.ndarray, gt: np.ndarray, ks=(1, 5, 10)) -> dict:
     """Recall@k of the correct text ``gt[i]`` among candidates ``Tc`` for query ``Z[i]`` (cosine),
     in both directions (texts that are the gt of several queries count once, as in the paper)."""
+    # Identical candidate texts (e.g. the many word-for-word "normal" reports in IU X-ray) have
+    # identical embeddings; collapse them so retrieving an identical copy of the gt counts as a hit
+    # instead of a tie that counts against the query. No effect when all texts are distinct.
+    _, grp, inv = np.unique(np.round(Tc, 6), axis=0, return_index=True, return_inverse=True)
+    inv = np.asarray(inv).reshape(-1)
+    Tc, gt = Tc[grp], inv[np.asarray(gt)]
     S = unit(Z) @ unit(Tc).T
     # ties count against the query (pessimistic rank), so a degenerate map (e.g. all zeros) scores 0
     rank_i2t = (S >= S[np.arange(len(Z)), gt][:, None]).sum(1) - 1
     out = {f"i2t_R@{k}": float((rank_i2t < k).mean()) for k in ks}
-    # text -> input: for each candidate text that is someone's gt, rank its (first) input
-    first = {}
-    for i, g in enumerate(gt):
-        first.setdefault(int(g), i)
-    cols = np.array(list(first))
-    rows = np.array([first[c] for c in cols])
+    # text -> input: for each distinct text that is someone's gt, the best rank of any of its inputs
+    cols = np.unique(gt)
     St = S[:, cols].T
-    rank_t2i = (St >= St[np.arange(len(cols)), rows][:, None]).sum(1) - 1
+    best = np.array([St[j, gt == c].max() for j, c in enumerate(cols)])
+    rank_t2i = (St > best[:, None]).sum(1) + ((St == best[:, None]) & (gt[None, :] != cols[:, None])).sum(1)
     out |= {f"t2i_R@{k}": float((rank_t2i < k).mean()) for k in ks}
     return out
 
