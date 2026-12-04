@@ -87,7 +87,7 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
     if method == "fed-sotalign":
         # federated SOTAlign: a linear teacher from the pooled pairs (one secure sum, as ours without
         # anchors), then FedAvg fine-tuning of the map with a pair loss plus a KL-of-OT-plans term on
-        # each site's unpaired anchors against public texts (Ndiaye et al. 2026, arXiv 2602.23353)
+        # each site's unpaired anchors against public texts (SOTAlign, arXiv 2602.23353)
         if corpus is None:
             raise ValueError("fed-sotalign needs the public text corpus")
         a_tf = align.whitener(m_all, shrink)
