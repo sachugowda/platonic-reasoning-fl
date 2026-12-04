@@ -127,3 +127,13 @@ def test_centroid_pseudo_pairs_help_with_one_pair_per_site(world):
     anch = run.evaluate(federated.fit("fedplato-global+anchor", sites, mc, corpus=corpus, n_clusters=30,
                                       anchor_weight=4.0), *ev)["i2t_R@1"]
     assert anch > plain
+
+
+def test_fedavg_learns_and_central_anchor_runs(world):
+    sites, mc, ev = _site_data(world, n=20)
+    corpus = run.load(world)["corpus"].astype(float)
+    fa = run.evaluate(federated.fit("fedavg", sites, mc, corpus=corpus, lr=1.0, sgd_rounds=50,
+                                    rng=np.random.default_rng(0)), *ev)["i2t_R@1"]
+    assert fa > 0.2  # far above chance (1/1000)
+    ca = run.evaluate(federated.fit("central+anchor", sites, mc, corpus=corpus, n_clusters=30), *ev)["i2t_R@1"]
+    assert ca > 0.5

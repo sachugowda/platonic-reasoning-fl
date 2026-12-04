@@ -48,7 +48,7 @@ def _dp(eps, delta):
 
 def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, rng=None,
         shrink=1.0, ridge_lam=1.0, kind="rot", corpus=None, anchor_weight=1.0, n_clusters=64,
-        rounds=10, ot_reg=0.05) -> Fitted:
+        rounds=10, ot_reg=0.05, lr=1.0, sgd_rounds=100, local_steps=5, prox_mu=0.1) -> Fitted:
     rng = rng or np.random.default_rng(0)
     K = len(sites)
     sigma = _dp(eps, delta)
@@ -73,9 +73,20 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
 
     t_tf = align.whitener(m_corpus, shrink)
 
+    if method in ("fedavg", "fedprox"):
+        # the standard FL recipe: a linear map trained by SGD on each site's pairs, averaged every round
+        t_tf = align.whitener(m_corpus, shrink)
+        a_tf = align.whitener(m_all, shrink)
+        if corpus is None:
+            raise ValueError("fedavg/fedprox need the public text corpus for negatives")
+        neg = t_tf(corpus[rng.choice(len(corpus), min(256, len(corpus)), replace=False)])
+        B = sgd_map([(a_tf(s.A_pairs), t_tf(s.T_pairs)) for s in sites], neg, lr=lr, rounds=sgd_rounds,
+                    local_steps=local_steps, mu=prox_mu if method == "fedprox" else 0.0, rng=rng)
+        return Fitted([a_tf] * K, B, t_tf)
+
     base = method.removesuffix("+anchor")
     anchored = base != method
-    if method in ("fedplato-global", "rotavg") or base == "fedplato-global":
+    if method in ("fedplato-global", "rotavg") or base in ("fedplato-global", "central"):
         a_tfs = [align.whitener(m_all, shrink)] * K
     elif method in ("fedplato-zca", "local"):
         a_tfs = [align.whitener(m, shrink) for m in m_sites]
@@ -98,15 +109,55 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
     if anchored:
         if corpus is None:
             raise ValueError("anchored methods need the public text corpus")
-        B = anchored_map(sum(Ms), [f(s.A_pool) for f, s in zip(a_tfs, sites)], t_tf(corpus),
+        feats = [f(s.A_pool) for f, s in zip(a_tfs, sites)]
+        if base == "central":  # non-private upper bound: centroids of the pooled data
+            feats = [np.concatenate(feats)]
+        B = anchored_map(sum(Ms), feats, t_tf(corpus),
                          n_pairs=sum(len(s.A_pairs) for s in sites), weight=anchor_weight, n_clusters=n_clusters,
                          rounds=rounds, reg=ot_reg, kind=kind, rng=rng)
         return Fitted(a_tfs, B, t_tf)
     return Fitted(a_tfs, align.map_from_cross(sum(Ms), kind), t_tf)
 
 
-METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedplato-global", "fedplato-zca", "fedplato-std", "fedplato-ot",
-           "fedplato-global+anchor", "fedplato-ot+anchor"]
+METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedavg", "fedprox", "fedplato-global", "fedplato-zca",
+           "fedplato-std", "fedplato-ot", "fedplato-global+anchor", "fedplato-ot+anchor", "central+anchor"]
+
+
+# ----------------------------------------------------------------------------------------------
+# FedAvg / FedProx baseline: a linear map trained by SGD with a contrastive loss.
+# ----------------------------------------------------------------------------------------------
+
+
+def sgd_map(site_pairs: list[tuple[np.ndarray, np.ndarray]], negatives: np.ndarray, lr: float, rounds: int,
+            local_steps: int, mu: float, rng, tau: float = 0.07, wd: float = 1e-4) -> np.ndarray:
+    """FedAvg (``mu = 0``) or FedProx (``mu > 0``) on a linear map ``B`` (d x k).
+
+    Each site minimises InfoNCE: its anchors, mapped by ``B``, must pick their own text among the site's
+    texts plus a fixed set of public-corpus negatives. Sites take ``local_steps`` gradient steps from
+    the global map, then the server averages the local maps weighted by pair count.
+    """
+    d = site_pairs[0][0].shape[1]
+    k = negatives.shape[1]
+    B = rng.normal(0, 1 / np.sqrt(d), (d, k))
+    data = [(align.unit(A), align.unit(T)) for A, T in site_pairs if len(A)]
+    N = align.unit(negatives)
+    w = np.array([len(A) for A, _ in data], dtype=float)
+    for _ in range(rounds):
+        locals_ = []
+        for A, T in data:
+            Bl = B.copy()
+            C = np.concatenate([T, N])
+            n = len(A)
+            for _ in range(local_steps):
+                S = (A @ Bl) @ C.T / tau
+                P = np.exp(S - S.max(1, keepdims=True))
+                P /= P.sum(1, keepdims=True)
+                P[np.arange(n), np.arange(n)] -= 1
+                grad = A.T @ (P @ C) / (tau * n) + wd * Bl + mu * (Bl - B)
+                Bl -= lr * grad
+            locals_.append(Bl)
+        B = sum(wi * Bl for wi, Bl in zip(w, locals_)) / w.sum()
+    return B
 
 
 # ----------------------------------------------------------------------------------------------
