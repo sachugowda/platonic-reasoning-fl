@@ -55,6 +55,8 @@ def read_karpathy(path: str, images_dir: str, limit: int | None):
     rows = []
     for m in meta:
         fp = index.get(m["filename"])
+        if fp is None and "cocoid" in m:  # COCO 2017 copies name the same images by id only
+            fp = index.get(f"{int(m['cocoid']):012d}.jpg")
         if fp is None:
             continue
         split = {"restval": "train"}.get(m["split"], m["split"])
