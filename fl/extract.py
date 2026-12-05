@@ -130,7 +130,7 @@ def anchor_features(paths, variant, model_id, bs, workers, device, max_side=0):
     return np.concatenate(out).astype(np.float16)
 
 
-def text_features(texts, model_id, subfolder, bs, device, max_length=64):
+def text_features(texts, model_id, subfolder, bs, device, max_length=64, pool="cls"):
     import torch
     from transformers import AutoModel, AutoTokenizer
 
@@ -141,7 +141,13 @@ def text_features(texts, model_id, subfolder, bs, device, max_length=64):
     with torch.inference_mode():
         for i in range(0, len(texts), bs):
             b = tok(texts[i:i + bs], return_tensors="pt", truncation=True, max_length=max_length, padding=True).to(device)
-            out.append(model(**b).last_hidden_state[:, 0].float().cpu().numpy())
+            h = model(**b).last_hidden_state
+            if pool == "mean":  # sentence-embedding models (sentence-transformers): mean over real tokens
+                m = b["attention_mask"].unsqueeze(-1).to(h.dtype)
+                h = (h * m).sum(1) / m.sum(1).clamp(min=1e-9)
+            else:
+                h = h[:, 0]
+            out.append(h.float().cpu().numpy())
     return np.concatenate(out).astype(np.float16)
 
 
@@ -149,7 +155,11 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--karpathy-json", default="")
     p.add_argument("--captions-csv", default="", help="fallback when no Karpathy JSON is available")
-    p.add_argument("--images", required=True)
+    p.add_argument("--images", default="", help="image folder (not needed with --anchors-from)")
+    p.add_argument("--text-pool", default="cls", choices=["cls", "mean"],
+                   help="[CLS] token (default) or mean of token states (sentence-embedding models)")
+    p.add_argument("--anchors-from", default="",
+                   help="reuse the image features of this features file and embed only the texts (same JSON)")
     p.add_argument("--out", required=True)
     p.add_argument("--variants", default="clean,blur,jpeg,lowres,noise")
     p.add_argument("--anchor", default="facebook/dinov2-base")
@@ -178,17 +188,30 @@ def main(argv=None):
     if any(len(r) > 3 and r[3] >= 0 for r in rows):  # optional coarse labels (IU X-ray: normal / abnormal)
         out["label"] = np.array([r[3] if len(r) > 3 else -1 for r in rows], dtype=np.int64)
     t0 = time.time()
-    out["text"] = text_features([r[2][0] for r in rows], a.text, a.text_subfolder, 256, device, a.max_length)
+    out["text"] = text_features([r[2][0] for r in rows], a.text, a.text_subfolder, 256, device, a.max_length, a.text_pool)
     if not a.no_corpus:
         corpus = [c for r in rows if r[1] == "train" for c in r[2]]
-        out["corpus"] = text_features(corpus, a.text, a.text_subfolder, 256, device, a.max_length)
+        out["corpus"] = text_features(corpus, a.text, a.text_subfolder, 256, device, a.max_length, a.text_pool)
     print(f"text done in {time.time() - t0:.0f}s", flush=True)
+    if a.anchors_from:  # texts only: copy the image features (same items, same order)
+        z = np.load(a.anchors_from)
+        if not np.array_equal(z["split"].astype(str), split.astype(str)):
+            raise SystemExit("--anchors-from was made from a different item list (split differs)")
+        for k in z.files:
+            if k.startswith("anchor__"):
+                out[k] = z[k]
+        np.savez(a.out, **out)
+        json.dump({"anchor": f"copied from {a.anchors_from}", "text": a.text, "text_pool": a.text_pool,
+                   "paths": paths, "captions": [r[2] for r in rows]}, open(a.out.rsplit(".", 1)[0] + ".json", "w"))
+        print("wrote", a.out, {k: v.shape for k, v in out.items()})
+        return
     for v in a.variants.split(","):
         t0 = time.time()
         out[f"anchor__{v}"] = anchor_features(paths, v, a.anchor, a.bs, a.workers, device, a.max_side)
         print(f"anchor {v} done in {time.time() - t0:.0f}s", flush=True)
         np.savez(a.out, **out)  # save after each variant, in case the session ends
-    json.dump({"anchor": a.anchor, "text": a.text, "text_subfolder": a.text_subfolder, "variants": a.variants,
+    json.dump({"anchor": a.anchor, "text": a.text, "text_subfolder": a.text_subfolder, "text_pool": a.text_pool,
+               "variants": a.variants,
                "paths": paths, "captions": [r[2] for r in rows]}, open(a.out.rsplit(".", 1)[0] + ".json", "w"))
     print("wrote", a.out, {k: v.shape for k, v in out.items()})
 

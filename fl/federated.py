@@ -49,7 +49,7 @@ def _dp(eps, delta):
 def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, rng=None,
         shrink=1.0, ridge_lam=1.0, kind="rot", corpus=None, anchor_weight=1.0, n_clusters=64,
         rounds=10, ot_reg=0.05, lr=1.0, sgd_rounds=100, local_steps=5, prox_mu=0.1, trace=None,
-        wp_batch=256) -> Fitted:
+        wp_batch=256, teacher_weight=1.0) -> Fitted:
     rng = rng or np.random.default_rng(0)
     K = len(sites)
     sigma = _dp(eps, delta)
@@ -86,10 +86,10 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
         return Fitted([a_tf] * K, B, t_tf)
 
     if method == "fedplato+sot":
-        # hybrid: our one-round anchored map (pseudo-pair weight 1) is the teacher and the starting point
-        # of federated SOTAlign's fine-tuning; anchor_weight is the KLOT weight, as for fed-sotalign
+        # hybrid: our one-round anchored map (pseudo-pair weight teacher_weight) is the teacher and the starting
+        # point of federated SOTAlign's fine-tuning; anchor_weight is the KLOT weight, as for fed-sotalign
         f0 = fit("fedplato-global+anchor", sites, m_corpus, eps, delta, rng, shrink, kind="rot", corpus=corpus,
-                 anchor_weight=1.0, n_clusters=n_clusters, rounds=rounds, ot_reg=ot_reg)
+                 anchor_weight=teacher_weight, n_clusters=n_clusters, rounds=rounds, ot_reg=ot_reg)
         a_tf = f0.site_tf[0]
         Fm, Gm = sot_map([(a_tf(s.A_pairs), t_tf(s.T_pairs), a_tf(s.A_pool)) for s in sites], f0.B, t_tf(corpus),
                          alpha=anchor_weight, lr=lr, rounds=sgd_rounds, local_steps=local_steps, rng=rng)

@@ -185,6 +185,7 @@ def main(argv=None):
     p.add_argument("--anchor-rounds", type=int, default=10, help="alternating refits of the pseudo-pairs (+anchor)")
     p.add_argument("--lr", default="0.3,3", help="learning rates tried for fedavg / fedprox / fed-sotalign (chosen on val)")
     p.add_argument("--sgd-rounds", type=int, default=100, help="communication rounds for fedavg / fedprox / fed-sotalign")
+    p.add_argument("--teacher-weight", type=float, default=1.0, help="pseudo-pair weight of the hybrid's teacher")
     p.add_argument("--wp-batch", type=int, default=256, help="samples per site per round (fed-wp, central-wp)")
     p.add_argument("--holdout", type=float, default=0.0, help="fraction of training items held by no site")
     p.add_argument("--corpus-mode", default="all", choices=["all", "holdout", "cross"])
@@ -254,7 +255,8 @@ def main(argv=None):
                            lr=lr if trained else 0.0, sgd_rounds=a.sgd_rounds,
                            clusters=a.clusters, ot_reg=a.ot_reg, anchor_rounds=a.anchor_rounds,
                            adim=a.adim, tdim=a.tdim, holdout=a.holdout, corpus_mode=a.corpus_mode,
-                           corpus_size=len(corpus), wp_batch=a.wp_batch if wp else 0)
+                           corpus_size=len(corpus), wp_batch=a.wp_batch if wp else 0,
+                           teacher_weight=a.teacher_weight if method == "fedplato+sot" else 0.0)
                 try:
                     if method == "oracle":
                         fitted = oracle_map(shrink, kind)
@@ -262,7 +264,8 @@ def main(argv=None):
                         fitted = federated.fit(method, sites, m_corpus, eps, a.delta, np.random.default_rng(seed),
                                                shrink, kind=kind, corpus=corpus, anchor_weight=aw,
                                                n_clusters=a.clusters, lr=lr, sgd_rounds=a.sgd_rounds,
-                                               ot_reg=a.ot_reg, rounds=a.anchor_rounds, wp_batch=a.wp_batch)
+                                               ot_reg=a.ot_reg, rounds=a.anchor_rounds, wp_batch=a.wp_batch,
+                                               teacher_weight=a.teacher_weight)
                     r = evaluate(fitted, site, A, T, split, K, "test", data["label"])
                     r["oracle_dist"] = float("nan")
                     if method in SHARED_FRAME and kind == "rot" and not isinstance(fitted.B, list):

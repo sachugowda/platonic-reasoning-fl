@@ -9,7 +9,7 @@ import pandas as pd
 
 KEY = ["K", "alpha", "shift", "variants", "pairs_per_site", "selection", "eps", "method", "kind"]
 # settings added later: kept apart when present (never chosen on validation)
-EXTRA_KEY = ["clusters", "ot_reg", "anchor_rounds", "sgd_rounds", "adim", "tdim", "holdout", "corpus_mode"]
+EXTRA_KEY = ["clusters", "ot_reg", "anchor_rounds", "sgd_rounds", "adim", "tdim", "holdout", "corpus_mode", "teacher_weight"]
 
 
 def best_by_val(d: pd.DataFrame, metric: str = "i2t_R@1") -> pd.DataFrame:
