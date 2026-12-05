@@ -8,13 +8,16 @@ import argparse
 import pandas as pd
 
 KEY = ["K", "alpha", "shift", "variants", "pairs_per_site", "selection", "eps", "method", "kind"]
+# settings added later: kept apart when present (never chosen on validation)
+EXTRA_KEY = ["clusters", "ot_reg", "anchor_rounds", "sgd_rounds", "adim", "tdim", "holdout", "corpus_mode"]
 
 
 def best_by_val(d: pd.DataFrame, metric: str = "i2t_R@1") -> pd.DataFrame:
+    key = KEY + [c for c in EXTRA_KEY if c in d]
     hp = ["shrink"] + [c for c in ("anchor_weight", "lr") if c in d]
-    g = d.groupby(KEY + hp, dropna=False)[[f"val_{metric}", metric]].agg(["mean", "std"]).reset_index()
+    g = d.groupby(key + hp, dropna=False)[[f"val_{metric}", metric]].agg(["mean", "std"]).reset_index()
     g.columns = ["_".join(c).rstrip("_") for c in g.columns]
-    i = g.groupby(KEY, dropna=False)[f"val_{metric}_mean"].idxmax()
+    i = g.groupby(key, dropna=False)[f"val_{metric}_mean"].idxmax()
     return g.loc[i]
 
 

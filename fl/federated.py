@@ -48,7 +48,8 @@ def _dp(eps, delta):
 
 def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, rng=None,
         shrink=1.0, ridge_lam=1.0, kind="rot", corpus=None, anchor_weight=1.0, n_clusters=64,
-        rounds=10, ot_reg=0.05, lr=1.0, sgd_rounds=100, local_steps=5, prox_mu=0.1) -> Fitted:
+        rounds=10, ot_reg=0.05, lr=1.0, sgd_rounds=100, local_steps=5, prox_mu=0.1, trace=None,
+        wp_batch=256) -> Fitted:
     rng = rng or np.random.default_rng(0)
     K = len(sites)
     sigma = _dp(eps, delta)
@@ -107,6 +108,26 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
                          alpha=anchor_weight, lr=lr, rounds=sgd_rounds, local_steps=local_steps, rng=rng)
         return Fitted([a_tf] * K, Fm, t_tf.then(Affine(np.zeros(Gm.shape[0]), Gm)))
 
+    if method in ("fed-wp", "central-wp"):
+        # Wasserstein Procrustes (Grave, Joulin & Berthet, AISTATS 2019) anchored by the real pairs:
+        # sample-level OT between the site's unlabeled anchors and public texts, no clustering.
+        # central-wp pools every site's features at the server (non-private upper bound); fed-wp keeps
+        # them at the sites, which send a d x k OT gradient per round (secure sum), sgd_rounds rounds.
+        if corpus is None:
+            raise ValueError("wasserstein procrustes needs the public text corpus")
+        if np.isfinite(eps):
+            raise ValueError("no DP accounting for the per-round OT gradients of wasserstein procrustes")
+        a_tf = align.whitener(m_all, shrink)
+        M = sum(align.cross(a_tf(s.A_pairs), t_tf(s.T_pairs)) for s in sites)
+        feats = [a_tf(s.A_pool) for s in sites]
+        if method == "central-wp":
+            feats, batch = [np.concatenate(feats)], wp_batch * K
+        else:
+            batch = wp_batch
+        B = wp_map(M, sum(len(s.A_pairs) for s in sites), feats, t_tf(corpus), weight=anchor_weight, lr=lr,
+                   rounds=sgd_rounds, batch=batch, reg=ot_reg, rng=rng, trace=trace)
+        return Fitted([a_tf] * K, B, t_tf)
+
     base = method.removesuffix("+anchor")
     anchored = base != method
     if method in ("fedplato-global", "rotavg") or base in ("fedplato-global", "central"):
@@ -137,14 +158,14 @@ def fit(method: str, sites: list[Site], m_corpus: dict, eps=np.inf, delta=1e-5, 
             feats = [np.concatenate(feats)]
         B = anchored_map(sum(Ms), feats, t_tf(corpus),
                          n_pairs=sum(len(s.A_pairs) for s in sites), weight=anchor_weight, n_clusters=n_clusters,
-                         rounds=rounds, reg=ot_reg, kind=kind, rng=rng)
+                         rounds=rounds, reg=ot_reg, kind=kind, rng=rng, trace=trace)
         return Fitted(a_tfs, B, t_tf)
     return Fitted(a_tfs, align.map_from_cross(sum(Ms), kind), t_tf)
 
 
 METHODS = ["local", "paper-rot", "ridge", "rotavg", "fedavg", "fedprox", "fed-sotalign", "fedplato+sot", "fedplato-global",
            "fedplato-zca", "fedplato-std", "fedplato-ot", "fedplato-global+anchor", "fedplato-ot+anchor",
-           "central+anchor"]
+           "central+anchor", "fed-wp", "central-wp"]
 
 
 # ----------------------------------------------------------------------------------------------
@@ -330,7 +351,7 @@ def _corpus_clusters(Tc: np.ndarray, k: int, rng, max_n: int = 20000):
 
 
 def anchored_map(M_pairs: np.ndarray, site_feats: list[np.ndarray], Tc: np.ndarray, n_pairs: int, weight: float,
-                 n_clusters: int, rounds: int, reg: float, kind: str, rng) -> np.ndarray:
+                 n_clusters: int, rounds: int, reg: float, kind: str, rng, trace: list | None = None) -> np.ndarray:
     """Real pairs plus pseudo-pairs between anchor and text *cluster centroids*.
 
     Sites send only k-means centroids and counts of their (transformed) unlabeled features; the
@@ -344,11 +365,53 @@ def anchored_map(M_pairs: np.ndarray, site_feats: list[np.ndarray], Tc: np.ndarr
     p, q = wa / wa.sum(), wt / wt.sum()
     Ua, Ut = align.unit(Ga), align.unit(Gt)
     B = align.map_from_cross(M_pairs, kind)
+    if trace is not None:  # diagnostics only: nothing here changes the fit
+        trace.append(dict(kind="anchor_init", B=B.copy(), Ua=Ua, Ut=Ut, p=p, q=q, wa=wa, wt=wt,
+                          n_pairs=n_pairs, weight=weight))
     for _ in range(rounds):
         Cost = 1 - align.unit(Ua @ B) @ Ut.T
         P = sinkhorn(Cost, p, q, reg)
         M_pseudo = Ua.T @ (P / P.sum()) @ Ut * (weight * max(n_pairs, 1))
-        B = align.map_from_cross(M_pairs + M_pseudo, kind)
+        B_new = align.map_from_cross(M_pairs + M_pseudo, kind)
+        if trace is not None:
+            trace.append(dict(kind="anchor_round", B=B_new.copy(), P=P / P.sum(), M_pseudo=M_pseudo,
+                              objective=float(np.sum(B_new * (M_pairs + M_pseudo))),
+                              ot_cost=float(np.sum(P / P.sum() * Cost)), step=float(np.linalg.norm(B_new - B))))
+        B = B_new
+    return B
+
+
+def wp_map(M_pairs: np.ndarray, n_pairs: int, site_feats: list[np.ndarray], Tc: np.ndarray, weight: float,
+           lr: float, rounds: int, batch: int, reg: float, rng, trace: list | None = None) -> np.ndarray:
+    """Anchored Wasserstein Procrustes: projected gradient ascent on the orthogonal group of
+    ``<B, M_pairs / n + weight * E[x^T P y]>``, where each round every site draws ``batch`` of its
+    unlabeled anchors and as many public texts, solves an entropic OT between them under the current
+    map (cosine cost) and sends ``x^T P y``; the server averages these (weighted by pool size), takes
+    a step of size ``lr`` and projects with the polar factor. Starts at the pairs' rotation.
+    ``weight`` plays the role it plays for the centroid pseudo-pairs (relative to the real pairs)."""
+    Mp = M_pairs / max(n_pairs, 1)
+    B = align.polar(M_pairs)
+    feats = [align.unit(F) for F in site_feats if len(F)]
+    w = np.array([len(F) for F in feats], dtype=float)
+    Y_all = align.unit(Tc)
+    if trace is not None:
+        trace.append(dict(kind="wp_init", B=B.copy()))
+    for r in range(rounds):
+        G = 0.0
+        for F, wk in zip(feats, w):
+            m = min(batch, len(F), len(Y_all))
+            X = F[rng.choice(len(F), m, replace=False)]
+            Y = Y_all[rng.choice(len(Y_all), m, replace=False)]
+            P = _log_sinkhorn(align.unit(X @ B) @ Y.T, reg) / m  # coupling with total mass 1
+            G = G + wk * (X.T @ P @ Y)
+        G = G / w.sum()
+        grad = Mp + weight * G
+        B_new = align.polar(B + lr * grad)
+        if trace is not None:
+            trace.append(dict(kind="wp_round", round=r, objective=float(np.sum(B_new * grad)),
+                              step=float(np.linalg.norm(B_new - B)),
+                              B=B_new.copy() if (r + 1) % 10 == 0 or r == rounds - 1 else None))
+        B = B_new
     return B
 
 
