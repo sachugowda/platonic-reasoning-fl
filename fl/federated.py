@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import json
+
 import numpy as np
 
 from fl import align
@@ -338,6 +340,26 @@ def kfed(feats: list[np.ndarray], k: int, rng, local_k: int | None = None, refin
 
 
 _corpus_cache: dict = {}
+_kfed_cache: dict = {}
+
+
+def _kfed_cached(feats: list[np.ndarray], k: int, rng):
+    """kfed, remembered across calls that see the same pools, the same k and the same random state.
+
+    The clusters depend only on the sites' unlabeled pools, k and the random generator's state, not on
+    the pair budget or the pseudo-pair weight, so a grid over those reuses them. The generator is left
+    in the state kfed would have left it in, so every later draw, and every result, is unchanged."""
+    key = (k, json.dumps(rng.bit_generator.state, sort_keys=True, default=int),
+           tuple((F.shape, float(F[:: max(1, len(F) // 64)].sum())) for F in feats))
+    if key in _kfed_cache:
+        G, N, state = _kfed_cache[key]
+        rng.bit_generator.state = state
+        return G, N
+    G, N = kfed(feats, k, rng)
+    if len(_kfed_cache) >= 8:
+        _kfed_cache.pop(next(iter(_kfed_cache)))
+    _kfed_cache[key] = (G, N, rng.bit_generator.state)
+    return G, N
 
 
 def _corpus_clusters(Tc: np.ndarray, k: int, rng, max_n: int = 20000):
@@ -360,7 +382,7 @@ def anchored_map(M_pairs: np.ndarray, site_feats: list[np.ndarray], Tc: np.ndarr
     OT with the clusters' masses as marginals), add the plan as pseudo-pairs to the real pair
     statistic, refit. ``weight`` is the pseudo-pairs' total weight relative to the real pairs.
     """
-    Ga, wa = kfed(site_feats, n_clusters, rng)
+    Ga, wa = _kfed_cached(site_feats, n_clusters, rng)
     Gt, wt = _corpus_clusters(Tc, n_clusters, rng)
     p, q = wa / wa.sum(), wt / wt.sum()
     Ua, Ut = align.unit(Ga), align.unit(Gt)
